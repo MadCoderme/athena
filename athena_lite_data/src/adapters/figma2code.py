@@ -1,15 +1,50 @@
-"""Adapter for xcodemind/Figma2Code -> canonical HTML + Tailwind (excludes test split)."""
+"""Adapter for xcodemind/Figma2Code -> canonical HTML + Tailwind (exact live schema, excludes test split)."""
 
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Any, Iterator, Optional
 
 from ..schema import AuditLogger, Bucket, CanonicalRecord, ReasonCode
 from .base import BaseSourceAdapter, escape_html, safe_hex_color
 
 
-def _extract_fill_color(node: dict[str, Any]) -> tuple[Optional[str], bool]:
+def _rgba_with_opacity(color_dict: Any, opacity: float = 1.0) -> str:
+    if not isinstance(color_dict, dict):
+        return safe_hex_color(color_dict, "#000000")
+    r = max(0, min(255, int(round(float(color_dict.get("r", 0)) * 255.0))))
+    g = max(0, min(255, int(round(float(color_dict.get("g", 0)) * 255.0))))
+    b = max(0, min(255, int(round(float(color_dict.get("b", 0)) * 255.0))))
+    a = float(color_dict.get("a", 1.0)) * float(opacity)
+    if a >= 0.99:
+        return f"#{r:02x}{g:02x}{b:02x}"
+    return f"rgba({r},{g},{b},{round(max(0.0, min(1.0, a)), 3)})"
+
+
+def _gradient_linear_css(fill: dict[str, Any]) -> Optional[str]:
+    stops = fill.get("gradientStops") or []
+    if not stops:
+        return None
+    handles = fill.get("gradientHandlePositions") or []
+    angle = 180.0
+    if len(handles) >= 2 and isinstance(handles[0], dict) and isinstance(handles[1], dict):
+        dx = float(handles[1].get("x", 0)) - float(handles[0].get("x", 0))
+        dy = float(handles[1].get("y", 1)) - float(handles[0].get("y", 0))
+        angle = (math.degrees(math.atan2(dy, dx)) + 90.0) % 360.0
+    fill_op = float(fill.get("opacity", 1.0))
+    stop_strs = [
+        f"{_rgba_with_opacity(s.get('color'), fill_op)} {round(float(s.get('position', 0)) * 100, 1)}%"
+        for s in stops
+        if isinstance(s, dict)
+    ]
+    return f"linear-gradient({round(angle, 1)}deg, {', '.join(stop_strs)})" if stop_strs else None
+
+
+def _extract_fill_info(node: dict[str, Any]) -> dict[str, Any]:
+    """Return resolved fill background CSS, imageRef, and solid ink color."""
+    info: dict[str, Any] = {"bg_css": None, "ink_css": None, "image_ref": None, "is_image": False}
     fills = node.get("fills") or node.get("fill") or []
     if isinstance(fills, dict):
         fills = [fills]
@@ -17,15 +52,106 @@ def _extract_fill_color(node: dict[str, Any]) -> tuple[Optional[str], bool]:
         if not isinstance(f, dict) or f.get("visible", True) is False:
             continue
         ftype = str(f.get("type") or "").upper()
+        fop = float(f.get("opacity", 1.0))
         if ftype == "IMAGE":
-            return "#cbd5e1", True
-        if "color" in f:
-            c = safe_hex_color(f["color"])
-            return c, False
+            ref = f.get("imageRef") or ""
+            info["is_image"] = True
+            info["image_ref"] = str(ref) if ref else None
+            return info
+        if ftype == "GRADIENT_LINEAR":
+            grad = _gradient_linear_css(f)
+            if grad:
+                info["bg_css"] = grad
+                if f.get("gradientStops"):
+                    info["ink_css"] = _rgba_with_opacity(f["gradientStops"][0].get("color"), fop)
+                return info
+        if ftype == "SOLID" or "color" in f:
+            c = _rgba_with_opacity(f.get("color"), fop)
+            info["bg_css"] = c
+            info["ink_css"] = c
+            return info
     bg = node.get("backgroundColor")
     if bg:
-        return safe_hex_color(bg), False
-    return None, False
+        c = _rgba_with_opacity(bg, 1.0)
+        info["bg_css"] = c
+        info["ink_css"] = c
+    return info
+
+
+def _parse_svg_assets(raw_assets: Any) -> dict[str, str]:
+    """Build multi-key lookup map for Figma2Code `svg_assets` (`[{path, svg}, ...]`)."""
+    out: dict[str, str] = {}
+    if isinstance(raw_assets, dict):
+        for k, v in raw_assets.items():
+            if isinstance(v, str) and "<svg" in v.lower():
+                ks = str(k)
+                out[ks] = v
+                out[ks.split("/")[-1]] = v
+    elif isinstance(raw_assets, list):
+        for item in raw_assets:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("svg") or item.get("content") or ""
+            if not isinstance(content, str) or "<svg" not in content.lower():
+                continue
+            p = str(item.get("path") or item.get("id") or item.get("node_id") or item.get("name") or "")
+            if not p:
+                continue
+            out[p] = content
+            base = p.split("/")[-1]
+            out[base] = content
+            stem = base.rsplit(".", 1)[0]
+            out[stem] = content
+            out[stem.replace("_", ":").replace("-", ";")] = content
+    return out
+
+
+def _normalize_inline_svg(svg: str, w: float, h: float) -> str:
+    s = re.sub(r"<\?xml[\s\S]*?\?>", "", svg, flags=re.IGNORECASE).strip()
+    # Fit cleanly inside parent container box
+    s = re.sub(
+        r"<svg\b([^>]*)>",
+        lambda m: (
+            "<svg "
+            + re.sub(r'\s+(?:width|height)\s*=\s*["\'][^"\']*["\']', "", m.group(1), flags=re.IGNORECASE).strip()
+            + f' width="{max(1, int(round(w)))}" height="{max(1, int(round(h)))}" style="width:100%;height:100%;display:block;">'
+        ),
+        s,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
+def _lookup_svg(svg_map: dict[str, str], image_ref: Optional[str], node_id: str) -> Optional[str]:
+    if image_ref:
+        for key in (image_ref, image_ref.split("/")[-1], image_ref.split("/")[-1].rsplit(".", 1)[0]):
+            if key in svg_map:
+                return svg_map[key]
+    if node_id:
+        norm = node_id.replace(":", "_").replace(";", "-")
+        for key in (node_id, norm, f"{norm}.svg", f"assets/svg_assets/{norm}.svg"):
+            if key in svg_map:
+                return svg_map[key]
+    return None
+
+
+def _get_node_bbox(node: dict[str, Any], parent_x: float, parent_y: float) -> tuple[float, float, float, float]:
+    bbox = node.get("absoluteBoundingBox") or node.get("bbox") or {}
+    if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+        return float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    bx = float(bbox.get("x", parent_x))
+    by = float(bbox.get("y", parent_y))
+    bw = float(bbox.get("width", node.get("width", 100)))
+    bh = float(bbox.get("height", node.get("height", 40)))
+    # Clamp unclipped masked cutouts via absoluteRenderBounds when strictly smaller
+    rb = node.get("absoluteRenderBounds")
+    if isinstance(rb, dict) and {"x", "y", "width", "height"}.issubset(rb.keys()):
+        rw, rh = float(rb["width"]), float(rb["height"])
+        if 0 < rw < bw * 0.98 or 0 < rh < bh * 0.98:
+            if float(rb["x"]) >= bx - 2 and float(rb["y"]) >= by - 2:
+                return float(rb["x"]), float(rb["y"]), rw, rh
+    return bx, by, bw, bh
 
 
 def _node_to_html(
@@ -40,22 +166,21 @@ def _node_to_html(
 ) -> str:
     if node_count is None:
         node_count = [0]
-    if depth > 10 or node_count[0] > 180 or node.get("visible", True) is False:
+    if depth > 14 or node_count[0] > 400:
+        return ""
+    # Skip hidden nodes, zero-opacity layers, and invisible alpha masks!
+    if node.get("visible", True) is False or node.get("isMask") is True:
+        return ""
+    op = node.get("opacity")
+    if isinstance(op, (int, float)) and float(op) <= 0.01:
         return ""
     node_count[0] += 1
 
     ntype = str(node.get("type") or "FRAME").upper()
-    name = str(node.get("name") or "")
     nid = str(node.get("id") or "")
-
-    bbox = node.get("absoluteBoundingBox") or node.get("bbox") or {}
-    if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
-        bx, by, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
-    else:
-        bx = float(bbox.get("x", parent_x))
-        by = float(bbox.get("y", parent_y))
-        bw = float(bbox.get("width", node.get("width", 100)))
-        bh = float(bbox.get("height", node.get("height", 40)))
+    bx, by, bw, bh = _get_node_bbox(node, parent_x, parent_y)
+    if bw <= 0 or bh <= 0:
+        return ""
 
     rx = round((bx - parent_x) * scale, 1)
     ry = round((by - parent_y) * scale, 1)
@@ -64,22 +189,58 @@ def _node_to_html(
 
     styles: list[str] = []
     classes: list[str] = []
+    is_abs_override = str(node.get("layoutPositioning") or "").upper() == "ABSOLUTE"
+    clips = bool(node.get("clipsContent", False))
+    hug_v = str(node.get("layoutSizingVertical") or "").upper() == "HUG"
+    hug_h = str(node.get("layoutSizingHorizontal") or "").upper() == "HUG"
+    is_single_line_hug_text = (
+        ntype == "TEXT"
+        and hug_h
+        and "\n" not in str(node.get("characters") or node.get("text") or "").strip()
+    )
 
     if depth == 0:
         classes.append("relative overflow-hidden")
-        styles.append(f"width:{rw}px;height:{rh}px;")
-    elif is_auto_layout_child:
-        styles.append(f"width:{rw}px;min-height:{rh}px;flex-shrink:0;")
+        styles.append(f"position:relative;overflow:hidden;width:{rw}px;height:{rh}px;")
+    elif is_auto_layout_child and not is_abs_override:
+        w_prop = "width:auto;" if is_single_line_hug_text else f"width:{rw}px;"
+        h_prop = f"min-height:{rh}px;" if (ntype == "TEXT" or hug_v) else f"height:{rh}px;"
+        styles.append(f"position:relative;{w_prop}{h_prop}flex-shrink:0;")
     else:
         classes.append("absolute")
-        styles.append(f"left:{rx}px;top:{ry}px;width:{rw}px;height:{rh}px;")
+        w_prop = "width:auto;" if is_single_line_hug_text else f"width:{rw}px;"
+        h_prop = f"min-height:{rh}px;" if (ntype == "TEXT" or hug_v) else f"height:{rh}px;"
+        styles.append(f"position:absolute;left:{rx}px;top:{ry}px;{w_prop}{h_prop}")
+
+    if clips and depth > 0:
+        classes.append("overflow-hidden")
+        styles.append("overflow:hidden;")
 
     # Auto-layout -> Flex
     layout_mode = str(node.get("layoutMode") or "").upper()
     is_flex = layout_mode in {"HORIZONTAL", "VERTICAL"}
     if is_flex:
         classes.append("flex")
-        classes.append("flex-row" if layout_mode == "HORIZONTAL" else "flex-col")
+        if layout_mode == "HORIZONTAL":
+            classes.append("flex-row")
+            styles.append("display:flex;flex-direction:row;")
+        else:
+            classes.append("flex-col")
+            styles.append("display:flex;flex-direction:column;")
+
+        if str(node.get("layoutWrap") or "").upper() == "WRAP":
+            styles.append("flex-wrap:wrap;")
+
+        prim_align = str(node.get("primaryAxisAlignItems") or "").upper()
+        jc_map = {"MIN": "flex-start", "CENTER": "center", "MAX": "flex-end", "SPACE_BETWEEN": "space-between"}
+        if prim_align in jc_map:
+            styles.append(f"justify-content:{jc_map[prim_align]};")
+
+        counter_align = str(node.get("counterAxisAlignItems") or "").upper()
+        ai_map = {"MIN": "flex-start", "CENTER": "center", "MAX": "flex-end", "BASELINE": "baseline"}
+        if counter_align in ai_map:
+            styles.append(f"align-items:{ai_map[counter_align]};")
+
         gap = float(node.get("itemSpacing") or 0) * scale
         if gap > 0.5:
             styles.append(f"gap:{round(gap, 1)}px;")
@@ -94,55 +255,68 @@ def _node_to_html(
     cr = node.get("cornerRadius")
     if isinstance(cr, (int, float)) and cr > 0.5:
         styles.append(f"border-radius:{round(float(cr) * scale, 1)}px;")
+    elif isinstance(node.get("rectangleCornerRadii"), list) and len(node["rectangleCornerRadii"]) == 4:
+        rads = [round(float(v) * scale, 1) for v in node["rectangleCornerRadii"]]
+        if any(v > 0.5 for v in rads):
+            styles.append(f"border-radius:{rads[0]}px {rads[1]}px {rads[2]}px {rads[3]}px;")
 
-    # Opacity
-    op = node.get("opacity")
-    if isinstance(op, (int, float)) and op < 0.99:
-        styles.append(f"opacity:{round(max(0.0, float(op)), 2)};")
+    if isinstance(op, (int, float)) and float(op) < 0.99:
+        styles.append(f"opacity:{round(float(op), 2)};")
 
-    # Fill / image
-    fill_color, is_img = _extract_fill_color(node)
-    if fill_color and ntype != "TEXT":
-        styles.append(f"background:{fill_color};")
+    fill_info = _extract_fill_info(node)
+    if fill_info["bg_css"] and ntype != "TEXT":
+        styles.append(f"background:{fill_info['bg_css']};")
 
     # Border / stroke
     strokes = node.get("strokes") or []
     sw = float(node.get("strokeWeight") or 0) * scale
     if strokes and sw >= 0.5 and isinstance(strokes[0], dict) and strokes[0].get("visible", True) is not False:
-        sc = safe_hex_color(strokes[0].get("color"), "#000000")
+        sc = _rgba_with_opacity(strokes[0].get("color"), float(strokes[0].get("opacity", 1.0)))
         styles.append(f"border:{round(sw, 1)}px solid {sc};")
 
-    # Text node
+    # TEXT node
     if ntype == "TEXT":
         chars = str(node.get("characters") or node.get("text") or "").strip()
         if not chars:
             return ""
         ts = node.get("style") or {}
+        if str(ts.get("textCase") or "").upper() == "UPPER":
+            chars = chars.upper()
         fs = max(8.0, float(ts.get("fontSize") or 16) * scale)
         fw = int(ts.get("fontWeight") or 400)
         ff = str(ts.get("fontFamily") or "Inter")
         align = str(ts.get("textAlignHorizontal") or "LEFT").lower()
         if align not in {"left", "center", "right", "justify"}:
             align = "left"
-        tc = fill_color or "#111827"
+        lh_px = ts.get("lineHeightPx")
+        lh_css = f"line-height:{round(max(fs, float(lh_px) * scale), 1)}px;" if lh_px else "line-height:1.25;"
+        ls = ts.get("letterSpacing")
+        ls_css = f"letter-spacing:{round(float(ls) * scale, 2)}px;" if ls and abs(float(ls)) > 0.1 else ""
+        tc = fill_info["ink_css"] or "#111827"
+        ws_css = "white-space:pre-wrap;" if "\n" in chars else ("white-space:nowrap;" if is_single_line_hug_text else "")
         styles.append(
             f"color:{tc};font-family:'{escape_html(ff)}',Inter,sans-serif;"
-            f"font-size:{round(fs, 1)}px;font-weight:{fw};text-align:{align};line-height:1.25;"
+            f"font-size:{round(fs, 1)}px;font-weight:{fw};text-align:{align};{lh_css}{ls_css}{ws_css}"
         )
-        return f'<div class="{" ".join(classes)}" style="{"".join(styles)}">{escape_html(chars)}</div>'
+        return f'<div tw="{" ".join(classes)}" style="{"".join(styles)}">{escape_html(chars)}</div>'
 
-    # Embedded SVG asset match
-    if nid and nid in svg_map:
+    # Embedded SVG asset match (via fills[k].imageRef OR node.id!)
+    matched_svg = _lookup_svg(svg_map, fill_info["image_ref"], nid)
+    if matched_svg:
+        # Remove any solid fill inherited behind transparent vector icon
+        clean_styles = [s for s in styles if not s.startswith("background:")]
         return (
-            f'<div class="{" ".join(classes)}" style="{"".join(styles)}">'
-            f'{svg_map[nid]}</div>'
+            f'<div tw="{" ".join(classes)}" style="{"".join(clean_styles)}">'
+            f'{_normalize_inline_svg(matched_svg, rw, rh)}</div>'
         )
 
-    if is_img:
+    # Raster image slot (only when NOT matched to an embedded SVG!)
+    if fill_info["is_image"]:
         aspect = round(rw / max(rh, 1.0), 3)
         return (
-            f'<div class="{" ".join(classes)} overflow-hidden" style="{"".join(styles)}">'
-            f'<img src="asset://placeholder_photo" data-aspect="{aspect}" class="w-full h-full object-cover" /></div>'
+            f'<div tw="{" ".join(classes)} overflow-hidden" style="{"".join(styles)}overflow:hidden;background:#cbd5e1;">'
+            f'<img src="asset://placeholder_photo" data-aspect="{aspect}" '
+            f'style="width:100%;height:100%;object-fit:cover;opacity:0.45;" /></div>'
         )
 
     children_html: list[str] = []
@@ -152,27 +326,27 @@ def _node_to_html(
             if c_html:
                 children_html.append(c_html)
 
-    cls_attr = f' class="{" ".join(classes)}"' if classes else ""
+    tw_attr = f' tw="{" ".join(classes)}"' if classes else ""
     style_attr = f' style="{"".join(styles)}"' if styles else ""
-    inner = "".join(children_html)
-    data_name = f' data-name="{escape_html(name[:40])}"' if name and depth <= 1 else ""
-    return f"<div{cls_attr}{style_attr}{data_name}>{inner}</div>"
+    return f"<div{tw_attr}{style_attr}>{''.join(children_html)}</div>"
 
 
-def _parse_svg_assets(raw_assets: Any) -> dict[str, str]:
-    out: dict[str, str] = {}
-    if isinstance(raw_assets, dict):
-        for k, v in raw_assets.items():
-            if isinstance(v, str) and "<svg" in v.lower():
-                out[str(k)] = v
-    elif isinstance(raw_assets, list):
-        for item in raw_assets:
-            if isinstance(item, dict):
-                key = str(item.get("id") or item.get("node_id") or item.get("name") or "")
-                content = item.get("content") or item.get("svg") or ""
-                if key and isinstance(content, str) and "<svg" in content.lower():
-                    out[key] = content
-    return out
+def _extract_prompt(row: dict[str, Any], out_w: int, out_h: int) -> str:
+    raw_ann = row.get("annotation")
+    if isinstance(raw_ann, dict):
+        ann = raw_ann
+    elif isinstance(raw_ann, str) and raw_ann.strip().startswith("{"):
+        try:
+            ann = json.loads(raw_ann)
+        except Exception:
+            ann = {}
+    else:
+        return str(raw_ann or "").strip() or f"Recreate this modern Figma UI layout ({out_w}x{out_h})."
+
+    desc = str(ann.get("description") or "").strip()
+    parts = [str(ann.get(k)) for k in ("platform", "theme", "content") if ann.get(k)]
+    prefix = f"[{' · '.join(parts)}] " if parts else ""
+    return (prefix + desc).strip() or f"Recreate this modern Figma UI layout ({out_w}x{out_h})."
 
 
 class Figma2CodeAdapter(BaseSourceAdapter):
@@ -185,7 +359,6 @@ class Figma2CodeAdapter(BaseSourceAdapter):
         skip_rows: int = 0,
         audit: Optional[AuditLogger] = None,
     ) -> Iterator[tuple[int, CanonicalRecord]]:
-        # Strictly exclude 'test' split!
         target_split = "rest" if self.split == "train" else self.split
         if "test" in target_split.lower():
             target_split = "rest"
@@ -201,34 +374,24 @@ class Figma2CodeAdapter(BaseSourceAdapter):
             sample_id = self.make_id(item_id)
             try:
                 raw_meta = row.get("processed_metadata") or row.get("raw_metadata")
-                if isinstance(raw_meta, str):
-                    tree = json.loads(raw_meta)
-                elif isinstance(raw_meta, dict):
-                    tree = raw_meta
-                else:
+                tree = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                if not isinstance(tree, dict):
                     raise ValueError("Metadata is neither JSON string nor dict")
                 root_node = tree.get("document") or tree.get("node") or tree
-                bbox = root_node.get("absoluteBoundingBox") or root_node.get("bbox") or {}
-                if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
-                    bx, by, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
-                else:
-                    bx = float(bbox.get("x", 0))
-                    by = float(bbox.get("y", 0))
-                    bw = float(bbox.get("width", 1200))
-                    bh = float(bbox.get("height", 800))
+                bx, by, bw, bh = _get_node_bbox(root_node, 0.0, 0.0)
                 max_dim = 1440.0
                 scale = min(1.0, max_dim / max(bw, bh, 1.0))
                 out_w = max(64, int(round(bw * scale)))
                 out_h = max(64, int(round(bh * scale)))
                 svg_map = _parse_svg_assets(row.get("svg_assets"))
                 html = _node_to_html(root_node, bx, by, False, svg_map, scale, depth=0)
-                annotation = str(row.get("annotation") or "").strip()
-                prompt = annotation or f"Recreate this modern Figma UI layout ({out_w}x{out_h})."
+                prompt = _extract_prompt(row, out_w, out_h)
                 meta = {
                     "filekey": row.get("filekey"),
                     "node_id": row.get("node_id"),
                     "page_url": row.get("page_url"),
                     "orig_size": [bw, bh],
+                    "svg_assets_count": len(row.get("svg_assets") or []),
                 }
                 rec = CanonicalRecord(
                     sample_id=sample_id,

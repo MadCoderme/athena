@@ -14,4 +14,4 @@ runs/
 reviews/*.html
 .env
 *.log
-work_dryrun
+work_*

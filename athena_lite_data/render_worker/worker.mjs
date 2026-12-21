@@ -148,6 +148,46 @@ function wrapSvgIfNeeded(markup, width, height) {
   return trimmed;
 }
 
+/**
+ * Takumi evaluates Tailwind utilities from `tw="..."`, NOT `class="..."`.
+ * Mirror every HTML opening tag's `class` attribute into `tw` (leaving `class`
+ * intact for `<style>` selectors) so standard Tailwind HTML renders accurately.
+ */
+function mirrorClassToTw(html) {
+  return html.replace(/<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*?)?>/g, (full, tag, attrs) => {
+    if (!attrs) return full;
+    const lowerTag = tag.toLowerCase();
+    // Leave SVG/style/script tags untouched
+    if (
+      lowerTag === "svg" ||
+      lowerTag === "path" ||
+      lowerTag === "circle" ||
+      lowerTag === "rect" ||
+      lowerTag === "ellipse" ||
+      lowerTag === "polygon" ||
+      lowerTag === "polyline" ||
+      lowerTag === "line" ||
+      lowerTag === "g" ||
+      lowerTag === "style" ||
+      lowerTag === "script"
+    ) {
+      return full;
+    }
+    // Skip if tag already defines a `tw=` attribute
+    if (/\btw\s*=/.test(attrs)) return full;
+    const m = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (!m) return full;
+    const clsVal = (m[1] ?? m[2] ?? "").trim();
+    if (!clsVal) return full;
+    const isSelfClosing = attrs.trimEnd().endsWith("/");
+    if (isSelfClosing) {
+      const idx = full.lastIndexOf("/>");
+      return `${full.slice(0, idx)} tw="${clsVal}" />`;
+    }
+    return `<${tag}${attrs} tw="${clsVal}">`;
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Paint-Tree Extraction Helpers (all returned objects are pure plain JS)
 // ---------------------------------------------------------------------------
@@ -503,7 +543,7 @@ async function handleRenderJob(req) {
 
   const { html: fontNormalized, substitutions } = rewriteFontsForRender(rawHtml);
   const resolved = resolveLocalAssetsForRender(fontNormalized);
-  const renderInput = wrapSvgIfNeeded(resolved, width, height);
+  const renderInput = mirrorClassToTw(wrapSvgIfNeeded(resolved, width, height));
 
   const run = async () => {
     let pngBuffer = null;

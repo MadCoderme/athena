@@ -139,3 +139,19 @@ def test_datikz_crisp_500_primitives_passes(tmp_path, worker, tok):
     bucket, reason, details = _render_and_eval(tmp_path, worker, tok, "datikz_500", svg, code_format="svg", domain="math_diagram")
     # Accept both OK and H8_LONG_CTX_RESERVE (3072..4096) — H7_SVG_GARBAGE must NOT falsely flag crisp diagrams!
     assert bucket == Bucket.ACCEPTED.value, f"Crisp DaTikZ diagram falsely rejected: {reason} {details}"
+
+
+def test_class_mirrored_to_tw_layout_positions(tmp_path, worker):
+    """Verify worker.mjs mirrors Tailwind `class=` to `tw=` so absolute/flex layouts position accurately."""
+    html = (
+        '<div class="relative w-[400px] h-[200px] bg-slate-900">'
+        '<div class="absolute left-[220px] top-[80px] w-[120px] h-[40px] text-white">POS</div>'
+        '</div>'
+    )
+    resp = worker.render(html, 400, 200, output_png_path=tmp_path / "tw_pos.png", want_paint_tree=True)
+    assert resp.get("ok"), resp.get("error")
+    runs = resp["paint_tree_summary"]["text_runs"]
+    assert runs, "Expected rendered text run"
+    assert runs[0]["x"] >= 210, f"class='absolute left-[220px]' collapsed to x={runs[0]['x']} (tw mirror failed!)"
+    assert runs[0]["y"] >= 70, f"class='absolute top-[80px]' collapsed to y={runs[0]['y']} (tw mirror failed!)"
+
