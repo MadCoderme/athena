@@ -24,6 +24,7 @@ class OriginType(str, Enum):
 class LicenseTier(str, Enum):
     PERMISSIVE = "permissive"
     RESEARCH_NC = "research_nc"
+    PRIVATE_REFERENCE = "private_reference"
 
 
 class Bucket(str, Enum):

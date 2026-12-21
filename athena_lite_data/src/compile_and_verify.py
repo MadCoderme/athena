@@ -625,14 +625,36 @@ def compile_and_verify_records(
                 rec.split_assigned = "long_ctx_reserve"
 
             if render_ok and native_png.exists():
-                if bucket != Bucket.ACCEPTED.value:
-                    ov_path = quarantine_dir / reason / f"{rec.sample_id}_defect.png"
-                    render_overlay(native_png, pt, details, ov_path, mode="hygiene")
-                    rec.overlay_path = str(ov_path.relative_to(wd))
-                elif make_paint_overlay:
-                    ov_path = previews_dir / rec.source_name / f"{rec.sample_id}_overlay.png"
-                    render_overlay(native_png, pt, details, ov_path, mode="paint_tree")
-                    rec.overlay_path = str(ov_path.relative_to(wd))
+                # Optional Chromium ground-truth vs Takumi SSIM parity check for web_section_extractor
+                try:
+                    raw_meta = json.loads(rec.raw_metadata_json or "{}")
+                    gt_rel = raw_meta.get("chromium_gt_path") or ""
+                    if gt_rel and (wd / gt_rel).exists():
+                        from .adapters.web_section_extractor import compute_ssim_parity
+                        ssim_score = compute_ssim_parity(wd / gt_rel, native_png)
+                        details["chromium_ssim"] = ssim_score
+                        rec.hygiene_details_json = json.dumps(details)
+                        if bucket == Bucket.ACCEPTED.value:
+                            # Gate A side-by-side: left = Chromium GT, right = Distilled Takumi re-render
+                            rec.overlay_path = str(native_png.relative_to(wd))
+                            rec.preview_native_path = gt_rel
+                            ov_handled = True
+                        else:
+                            ov_handled = False
+                    else:
+                        ov_handled = False
+                except Exception:
+                    ov_handled = False
+
+                if not ov_handled:
+                    if bucket != Bucket.ACCEPTED.value:
+                        ov_path = quarantine_dir / reason / f"{rec.sample_id}_defect.png"
+                        render_overlay(native_png, pt, details, ov_path, mode="hygiene")
+                        rec.overlay_path = str(ov_path.relative_to(wd))
+                    elif make_paint_overlay:
+                        ov_path = previews_dir / rec.source_name / f"{rec.sample_id}_overlay.png"
+                        render_overlay(native_png, pt, details, ov_path, mode="paint_tree")
+                        rec.overlay_path = str(ov_path.relative_to(wd))
 
             if audit:
                 audit.log(rec.sample_id, rec.source_name, rec.bucket, rec.reason_code, "compile", {"token_count": rec.token_count})

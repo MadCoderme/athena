@@ -289,4 +289,73 @@ def test_tailwind_oss_and_aescode_adapters_contract(tmp_path):
     assert p == "SaaS hero" and "<!DOCTYPE html>" in c
 
 
+def test_inline_svg_tailwind_sizing_24x24(tmp_path, worker):
+    """Bug B regression test: `<svg class='w-6 h-6'>` MUST render at exact 24x24px, NOT container width."""
+    html = (
+        '<div class="w-[300px] h-[200px] flex items-center justify-center bg-white">'
+        '<svg class="w-6 h-6 text-slate-900" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">'
+        '<path d="M5 12h14"/></svg></div>'
+    )
+    resp = worker.render(html, 300, 200, output_png_path=tmp_path / "svg_24.png", want_paint_tree=True)
+    assert resp.get("ok"), resp.get("error")
+    svg_nodes = [n for n in resp["paint_tree_summary"]["nodes"] if n.get("tag") == "svg"]
+    assert svg_nodes, "Expected <svg> node in paint tree"
+    assert all(round(n["w"]) == 24 and round(n["h"]) == 24 for n in svg_nodes), (
+        f"Inline SVG w-6 h-6 did not render at 24x24px: {[(n['w'], n['h']) for n in svg_nodes]}"
+    )
+
+
+def test_tailwind_oss_unique_ids_and_round_robin(tmp_path):
+    """Bug A & C regression test: zero ID collisions across nested theme dirs + balanced round-robin repos."""
+    from athena_lite_data.src.adapters.tailwind_oss import TailwindOSSAdapter
+
+    repos = tmp_path / "repos"
+    # Mock tailblocks with TWO distinct categories both having dark/a.js
+    for cat in ("blog", "contact"):
+        d = repos / "tailblocks" / "src" / "blocks" / cat / "dark"
+        d.mkdir(parents=True)
+        (d / "a.js").write_text(
+            f"export default function A() {{ return (<section className=\"p-8 bg-slate-900 text-white\"><h2>{cat}</h2>"
+            + "<p>Block content padding text for minimum length threshold checking.</p>" * 3
+            + "</section>); }",
+            encoding="utf-8",
+        )
+    # Mock hyperui
+    hd = repos / "hyperui" / "public" / "examples" / "marketing"
+    hd.mkdir(parents=True)
+    (hd / "hero.html").write_text(
+        "<section class=\"p-8 bg-white\"><h1>Hero</h1>" + "<p>HyperUI sample text padding.</p>" * 5 + "</section>",
+        encoding="utf-8",
+    )
+    # Mock flowbite
+    fd = repos / "flowbite" / "content" / "components"
+    fd.mkdir(parents=True)
+    (fd / "cards.md").write_text(
+        "```html\n<div class=\"p-6 bg-white rounded-xl border\"><h3>Card</h3>" + "<p>Flowbite sample content text.</p>" * 5 + "</div>\n```",
+        encoding="utf-8",
+    )
+
+    ad = TailwindOSSAdapter(
+        {
+            "hf_id": "oss:test",
+            "origin_type": "human_authored",
+            "license_tier": "permissive",
+            "license_note": "MIT",
+            "domain": "ui_web",
+            "target_count": 10,
+            "auto_clone": False,
+        },
+        repos_root=repos,
+    )
+    recs = [r for _, r in ad.iter_records(max_samples=10)]
+    assert len(recs) == 4
+    # Zero ID collisions!
+    assert len({r.sample_id for r in recs}) == 4
+    assert len({r.source_item_id for r in recs}) == 4
+    # First 3 records come from 3 DISTINCT repos via round-robin!
+    first_three_repos = {r.source_split for r in recs[:3]}
+    assert first_three_repos == {"flowbite", "hyperui", "tailblocks"}, f"Expected balanced round-robin, got {first_three_repos}"
+
+
+
 

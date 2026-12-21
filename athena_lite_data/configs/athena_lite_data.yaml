@@ -142,16 +142,31 @@ sources:
     local_dirs: []
 
   aescode:
-    enabled: false  # Optional comparison source — enable explicitly via --sources ...,aescode
-    priority: "COMPARE"
+    enabled: false  # DROPPED: pulls WebGL/3D canvas apps incompatible with static Takumi + dark-neon AI aesthetic
+    priority: "DROPPED"
     hf_id: "SamuelBang/AesCode-358K"
     origin_type: "curated_teacher"
     license_tier: "permissive"
-    license_note: "Optional comparison teacher data (strictly origin_type='curated_teacher', >=1200 tok)"
+    license_note: "Dropped after Gate A review #3 (20/20 quarantined)"
     domain: "ui_web"
-    target_count: 500
+    target_count: 0
     min_tokens: 1200
     max_tokens: 3072
+
+  web_section_extractor:
+    enabled: false  # Enable explicitly via --sources ...,web_section_extractor (private repo only!)
+    priority: "P0_PRIVATE"
+    hf_id: "playwright:seed_urls.txt"
+    origin_type: "human_authored"
+    license_tier: "private_reference"
+    license_note: "Private crawled reference only — strictly segregated from permissive OSS shards!"
+    domain: "ui_web"
+    target_count: 500
+    seed_urls_path: "athena_lite_data/configs/seed_urls.txt"
+    delay_seconds: 2.0
+    max_sections_per_site: 4
+    min_section_height: 220
+    max_section_height: 1200
 
   wikipedia_svg:
     enabled: false  # Off by default unless --include-nc is passed

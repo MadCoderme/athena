@@ -28,6 +28,7 @@ from athena_lite_data.src.adapters.modern_ui_repo import ModernUIRepoAdapter
 from athena_lite_data.src.adapters.svg_human import SAgogeAdapter, SVGRepoAdapter, WikipediaSVGAdapter
 from athena_lite_data.src.adapters.tailwind_oss import TailwindOSSAdapter
 from athena_lite_data.src.adapters.vectorgym import VectorGymAdapter
+from athena_lite_data.src.adapters.web_section_extractor import WebSectionExtractorAdapter
 from athena_lite_data.src.adapters.webcode_human import WebCode2MAdapter
 from athena_lite_data.src.adapters.webdev_pref import WebDevPreferenceAdapter
 from athena_lite_data.src.canonicalize import TokenCounter
@@ -69,6 +70,7 @@ def _build_adapter(
     modern_ui_dirs: Optional[list[str]] = None,
     tailwind_oss_dirs: Optional[list[str]] = None,
     clone_tailwind_oss: bool = False,
+    seed_urls_path: Optional[str] = None,
 ):
     sc = cfg_sources[name]
     cls_map = {
@@ -95,6 +97,8 @@ def _build_adapter(
             repos_root=(workdir / "repos") if workdir else None,
             auto_clone=clone_tailwind_oss or bool(sc.get("auto_clone", False)),
         )
+    if name == "web_section_extractor":
+        return WebSectionExtractorAdapter(sc, seed=seed, token=token, seed_urls_path=seed_urls_path or None, workdir=workdir)
     if name == "wikipedia_svg":
         return WikipediaSVGAdapter(sc, seed=seed, token=token, include_nc=include_nc)
     if name not in cls_map:
@@ -137,6 +141,7 @@ def main() -> int:
     ap.add_argument("--modern-ui-dir", type=str, default="", help="Comma-separated local MIT/Apache-2.0 HTML+Tailwind UI directories")
     ap.add_argument("--tailwind-oss-dir", type=str, default="", help="Comma-separated local Tailwind OSS repo/component directories")
     ap.add_argument("--clone-tailwind-oss", action="store_true", help="Shallow-clone hyperui/tailblocks/flowbite/play-tailwind into <workdir>/repos")
+    ap.add_argument("--seed-urls", type=str, default="", help="Path to seed_urls.txt for Playwright web_section_extractor")
     ap.add_argument("--samples-per-source", type=int, default=0, help="Override cap per source")
     ap.add_argument("--log-every", type=int, default=0, help="Progress log cadence (non-TTY/Kaggle mode)")
     ap.add_argument("--max-scan-multiplier", type=int, default=25, help="Max rows scanned per requested sample before stopping a sparse stream")
@@ -234,6 +239,7 @@ def main() -> int:
                     src_name, cfg_sources, seed, token, args.include_nc,
                     workdir=workdir, modern_ui_dirs=modern_ui_dirs,
                     tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
+                    seed_urls_path=args.seed_urls or None,
                 )
                 rep = adapter.probe_schema(max_rows=3)
                 probe_reports.append(rep.to_dict())
@@ -294,6 +300,7 @@ def main() -> int:
                     src_name, cfg_sources, seed, token, args.include_nc,
                     workdir=workdir, modern_ui_dirs=modern_ui_dirs,
                     tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
+                    seed_urls_path=args.seed_urls or None,
                 )
                 cur = ckpt.get_source_cursor(src_name) if args.resume else {"row_idx": -1, "shard_idx": 0, "total_processed": 0}
                 skip = int(cur.get("row_idx", -1)) + 1

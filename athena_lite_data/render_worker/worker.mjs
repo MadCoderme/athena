@@ -175,9 +175,9 @@ function mirrorClassToTw(html) {
   return html.replace(/<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*?)?>/g, (full, tag, attrs) => {
     if (!attrs) return full;
     const lowerTag = tag.toLowerCase();
-    // Leave SVG/style/script tags untouched
+    // Leave SVG child primitives and style/script tags untouched,
+    // BUT DO mirror `class=` -> `tw=` on outer <svg> so w-*/h-* sizing works!
     if (
-      lowerTag === "svg" ||
       lowerTag === "path" ||
       lowerTag === "circle" ||
       lowerTag === "rect" ||
