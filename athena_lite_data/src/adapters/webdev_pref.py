@@ -197,10 +197,15 @@ class WebDevPreferenceAdapter(BaseSourceAdapter):
                     audit.log(sample_id, self.source_name, Bucket.QUARANTINED_COMPILE_ERROR, ReasonCode.SCHEMA_SKIP, "ingest", {"reason": "no_static_html_or_jsx"})
                 continue
 
-            # Reject interactive JS-heavy games/apps that won't render statically in Takumi
+            # Reject interactive JS-heavy games/apps or unrendered JSX template expressions
             if _DYNAMIC_APP_RE.search(prompt + "\n" + code[:2000]):
                 if audit:
                     audit.log(sample_id, self.source_name, Bucket.QUARANTINED_HYGIENE, ReasonCode.DYNAMIC_JS_APP, "ingest")
+                continue
+            # Reject leftover raw JSX expressions or leaked map/template fragments
+            if re.search(r"`\}|\)\)\}|\{[a-zA-Z0-9_]+\s*(?:\.|\[|\(|\+|-|\?|&&|\|\|)", code):
+                if audit:
+                    audit.log(sample_id, self.source_name, Bucket.QUARANTINED_HYGIENE, ReasonCode.DYNAMIC_JS_APP, "ingest", {"reason": "unrendered_jsx_expr"})
                 continue
 
             full_prompt = f"{title}: {prompt}" if title and title.lower() not in prompt.lower() else prompt

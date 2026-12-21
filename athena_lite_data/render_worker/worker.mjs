@@ -551,7 +551,11 @@ async function handleRenderJob(req) {
   await ensureFontsRegistered();
 
   const width = Math.max(16, Math.min(2400, Number(req.width) || 512));
-  const height = Math.max(16, Math.min(2400, Number(req.height) || 512));
+  const rawHeight = req.height === null || req.height === undefined ? 0 : Number(req.height);
+  const autoHeight = Boolean(req.auto_height) || rawHeight <= 0;
+  let height = autoHeight ? 0 : Math.max(16, Math.min(2400, rawHeight || 512));
+  const minH = Number(req.min_height) || 360;
+  const maxH = Number(req.max_height) || 1200;
   const timeoutMs = Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS;
   const rawHtml = String(req.html || "");
 
@@ -561,10 +565,21 @@ async function handleRenderJob(req) {
 
   const { html: fontNormalized, substitutions } = rewriteFontsForRender(rawHtml);
   const { html: resolved, images: mountedImages } = collectMountedAssets(fontNormalized, req.asset_root || null);
-  const renderInput = mirrorClassToTw(wrapSvgIfNeeded(resolved, width, height));
+  const renderInput = mirrorClassToTw(wrapSvgIfNeeded(resolved, width, height || 800));
   const imgOpt = mountedImages.length > 0 ? { images: mountedImages } : {};
 
   const run = async () => {
+    // Tight fitted auto-height for standalone components (clamped to [minH, maxH] — no giant empty voids!)
+    if (autoHeight) {
+      let measureTree = null;
+      try {
+        measureTree = await painter.paint(renderInput, { width, ...imgOpt });
+        const contentH = Math.ceil(measureTree.height || minH);
+        height = Math.max(minH, Math.min(maxH, contentH));
+      } finally {
+        if (measureTree) measureTree.free();
+      }
+    }
     let pngBuffer = null;
     if (req.output_png_path || req.save_512_png_path || req.want_png_bytes) {
       pngBuffer = await renderer.render(renderInput, {

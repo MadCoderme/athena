@@ -17,6 +17,7 @@ import pyarrow as pa
 class OriginType(str, Enum):
     HUMAN_AUTHORED = "human_authored"
     HUMAN_PREFERRED = "human_preferred"
+    CURATED_TEACHER = "curated_teacher"
     SYNTHETIC_REPLAY = "synthetic_replay"
 
 

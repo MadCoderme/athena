@@ -229,3 +229,64 @@ def test_precompile_token_budget_guard_skips_takumi(tmp_path, worker, tok):
     assert json.loads(out[0].hygiene_details_json).get("pre_compile") is True
 
 
+def test_tailwind_blue_box_pixel_rendering(tmp_path, worker):
+    """Critical renderer test: Tailwind v4 class= blue rounded box with centered white >=24px text."""
+    html = (
+        '<div class="w-[300px] h-[200px] bg-blue-600 rounded-2xl '
+        'flex items-center justify-center text-white text-2xl font-bold p-8">TEST</div>'
+    )
+    out_png = tmp_path / "tw_blue_box.png"
+    resp = worker.render(html, 300, 200, output_png_path=out_png, want_paint_tree=True)
+    assert resp.get("ok"), resp.get("error")
+    arr = np.asarray(Image.open(out_png).convert("RGBA"))
+    # Outer corner outside rounded-2xl must be transparent
+    assert arr[0, 0, 3] == 0, f"Expected transparent rounded outer corner, got RGBA={arr[0, 0].tolist()}"
+    # Inner pixel must be Tailwind blue-600 (oklch #155dfc / #2563eb family)
+    r, g, b, a = [int(x) for x in arr[40, 40]]
+    assert a == 255 and b > 200 and r < 80, f"Expected blue box fill at (40,40), got RGBA={[r, g, b, a]}"
+    # White text >= 24px tall
+    runs = resp["paint_tree_summary"]["text_runs"]
+    assert runs, "Expected rendered TEST text run"
+    assert runs[0]["font_size"] >= 24
+    assert runs[0]["h"] >= 24
+    assert runs[0]["color"]["r"] >= 240 and runs[0]["color"]["g"] >= 240 and runs[0]["color"]["b"] >= 240
+
+
+def test_tight_component_auto_height_viewport(tmp_path, worker):
+    """Standalone components (height=0) must render on a tight fitted 1024xauto canvas clamped to [360, 1200]."""
+    html = '<div class="w-full bg-slate-100 p-10"><div class="bg-white rounded-xl p-8 text-slate-900 text-xl">Compact Card</div></div>'
+    resp = worker.render(html, 1024, 0, auto_height=True, min_height=360, max_height=1200, output_png_path=tmp_path / "auto_h.png", want_paint_tree=True)
+    assert resp.get("ok"), resp.get("error")
+    assert 360 <= resp["height"] <= 500, f"Expected tight fitted height in [360, 500], got {resp['height']}"
+
+
+def test_tailwind_oss_and_aescode_adapters_contract(tmp_path):
+    from athena_lite_data.src.adapters.aescode import _extract_aescode_payload
+    from athena_lite_data.src.adapters.tailwind_oss import TailwindOSSAdapter
+
+    # Create mock local hyperui component file
+    comp_dir = tmp_path / "mock_tw"
+    comp_dir.mkdir()
+    (comp_dir / "pricing-card.html").write_text(
+        '<section class="bg-white py-12"><div class="max-w-4xl mx-auto p-8 rounded-2xl border">'
+        '<h2 class="text-3xl font-bold text-slate-900">Pro Plan</h2><p class="text-slate-600 mt-2">Clean pricing.</p>'
+        '</div></section><script>alert(1)</script>',
+        encoding="utf-8",
+    )
+    tw_ad = TailwindOSSAdapter(
+        {"hf_id": "oss:test", "origin_type": "human_authored", "license_tier": "permissive", "license_note": "MIT", "domain": "ui_web", "target_count": 10},
+        local_dirs=[comp_dir],
+    )
+    assert tw_ad.probe_schema().status == "ok"
+    recs = [r for _, r in tw_ad.iter_records(max_samples=5)]
+    assert len(recs) == 1
+    assert recs[0].origin_type == "human_authored"
+    assert recs[0].height == 0  # triggers tight auto-height!
+    assert "<script" not in recs[0].canonical_code.lower()
+
+    # AesCode payload extractor contract
+    p, c = _extract_aescode_payload({"prompt": "SaaS hero", "code": "```html\n<!DOCTYPE html><html><body><div>Hero</div></body></html>\n```"})
+    assert p == "SaaS hero" and "<!DOCTYPE html>" in c
+
+
+

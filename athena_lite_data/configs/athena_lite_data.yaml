@@ -36,11 +36,11 @@ eval_blind_count: 60
 sources:
   crello:
     enabled: true
-    priority: "P0"
+    priority: "P1"
     hf_id: "cyberagent/crello"
     origin_type: "human_authored"
     license_tier: "permissive"
-    license_note: "CDLA-Permissive-2.0"
+    license_note: "CDLA-Permissive-2.0 (CPT pool only after Gate C cherry-picking; do NOT blindly promote to Gold SFT)"
     domain: "poster_social"
     target_count: 12000
     split: "train"
@@ -120,14 +120,38 @@ sources:
     max_html_tokens: 2000
 
   webdev_pref:
-    enabled: true
-    priority: "P2"
+    enabled: false  # Dropped from training: toy snippets & unrendered React fragments; optional eval prompt list only
+    priority: "EVAL_ONLY"
     hf_id: "lmarena-ai/webdev-arena-preference-10k"
     origin_type: "human_preferred"
     license_tier: "permissive"
-    license_note: "Real user prompts with human voter winners"
+    license_note: "Eval prompt list only — NOT included in training"
     domain: "ui_web"
     target_count: 2000
+
+  tailwind_oss:
+    enabled: true
+    priority: "P0"
+    hf_id: "oss:hyperui+tailblocks+tailwind-landing+flowbite+play-tailwind"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "MIT/Apache-2.0 static HTML+Tailwind v4 OSS components & full landing pages"
+    domain: "ui_web"
+    target_count: 1000
+    auto_clone: true
+    local_dirs: []
+
+  aescode:
+    enabled: false  # Optional comparison source — enable explicitly via --sources ...,aescode
+    priority: "COMPARE"
+    hf_id: "SamuelBang/AesCode-358K"
+    origin_type: "curated_teacher"
+    license_tier: "permissive"
+    license_note: "Optional comparison teacher data (strictly origin_type='curated_teacher', >=1200 tok)"
+    domain: "ui_web"
+    target_count: 500
+    min_tokens: 1200
+    max_tokens: 3072
 
   wikipedia_svg:
     enabled: false  # Off by default unless --include-nc is passed

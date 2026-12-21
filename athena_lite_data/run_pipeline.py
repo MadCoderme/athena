@@ -19,12 +19,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from athena_lite_data.src.adapters.aescode import AesCodeAdapter
 from athena_lite_data.src.adapters.code_replay import CodeReplayAdapter
 from athena_lite_data.src.adapters.crello import CrelloAdapter
 from athena_lite_data.src.adapters.datikz_human import DaTikZHumanAdapter
 from athena_lite_data.src.adapters.figma2code import Figma2CodeAdapter
 from athena_lite_data.src.adapters.modern_ui_repo import ModernUIRepoAdapter
 from athena_lite_data.src.adapters.svg_human import SAgogeAdapter, SVGRepoAdapter, WikipediaSVGAdapter
+from athena_lite_data.src.adapters.tailwind_oss import TailwindOSSAdapter
 from athena_lite_data.src.adapters.vectorgym import VectorGymAdapter
 from athena_lite_data.src.adapters.webcode_human import WebCode2MAdapter
 from athena_lite_data.src.adapters.webdev_pref import WebDevPreferenceAdapter
@@ -65,6 +67,8 @@ def _build_adapter(
     include_nc: bool,
     workdir: Optional[Path] = None,
     modern_ui_dirs: Optional[list[str]] = None,
+    tailwind_oss_dirs: Optional[list[str]] = None,
+    clone_tailwind_oss: bool = False,
 ):
     sc = cfg_sources[name]
     cls_map = {
@@ -75,12 +79,22 @@ def _build_adapter(
         "datikz": DaTikZHumanAdapter,
         "webcode2m": WebCode2MAdapter,
         "webdev_pref": WebDevPreferenceAdapter,
+        "aescode": AesCodeAdapter,
         "code_replay": CodeReplayAdapter,
     }
     if name == "crello":
         return CrelloAdapter(sc, seed=seed, token=token, assets_dir=(workdir / "assets" / "crello") if workdir else None)
     if name == "modern_ui_repo":
         return ModernUIRepoAdapter(sc, seed=seed, token=token, local_dirs=modern_ui_dirs or None)
+    if name == "tailwind_oss":
+        return TailwindOSSAdapter(
+            sc,
+            seed=seed,
+            token=token,
+            local_dirs=tailwind_oss_dirs or None,
+            repos_root=(workdir / "repos") if workdir else None,
+            auto_clone=clone_tailwind_oss or bool(sc.get("auto_clone", False)),
+        )
     if name == "wikipedia_svg":
         return WikipediaSVGAdapter(sc, seed=seed, token=token, include_nc=include_nc)
     if name not in cls_map:
@@ -121,6 +135,8 @@ def main() -> int:
     )
     ap.add_argument("--sources", type=str, default="", help="Comma-separated subset of source names")
     ap.add_argument("--modern-ui-dir", type=str, default="", help="Comma-separated local MIT/Apache-2.0 HTML+Tailwind UI directories")
+    ap.add_argument("--tailwind-oss-dir", type=str, default="", help="Comma-separated local Tailwind OSS repo/component directories")
+    ap.add_argument("--clone-tailwind-oss", action="store_true", help="Shallow-clone hyperui/tailblocks/flowbite/play-tailwind into <workdir>/repos")
     ap.add_argument("--samples-per-source", type=int, default=0, help="Override cap per source")
     ap.add_argument("--log-every", type=int, default=0, help="Progress log cadence (non-TTY/Kaggle mode)")
     ap.add_argument("--max-scan-multiplier", type=int, default=25, help="Max rows scanned per requested sample before stopping a sparse stream")
@@ -195,6 +211,7 @@ def main() -> int:
 
     token = os.environ.get(cfg.get("hf_token_env", "HF_TOKEN")) or None
     modern_ui_dirs = [p.strip() for p in args.modern_ui_dir.split(",") if p.strip()]
+    tailwind_oss_dirs = [p.strip() for p in args.tailwind_oss_dir.split(",") if p.strip()]
     styles = _load_styles()
     tok_counter = TokenCounter(cfg.get("tokenizer_id", "Qwen/Qwen3-VL-2B-Instruct"), allow_fallback=True)
     log(f"[tokenizer] id={tok_counter.tokenizer_id} fallback={tok_counter.using_fallback}")
@@ -213,7 +230,11 @@ def main() -> int:
         ) as worker:
             for src_i, src_name in enumerate(selected, start=1):
                 log(f"\n[SOURCE {src_i}/{len(selected)}] {src_name} — probing schema (target={per_src} samples)...")
-                adapter = _build_adapter(src_name, cfg_sources, seed, token, args.include_nc, workdir=workdir, modern_ui_dirs=modern_ui_dirs)
+                adapter = _build_adapter(
+                    src_name, cfg_sources, seed, token, args.include_nc,
+                    workdir=workdir, modern_ui_dirs=modern_ui_dirs,
+                    tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
+                )
                 rep = adapter.probe_schema(max_rows=3)
                 probe_reports.append(rep.to_dict())
                 if rep.status != "ok":
@@ -269,7 +290,11 @@ def main() -> int:
             timeout_ms=int(cfg.get("worker_timeout_ms", 5000)),
         ) as worker:
             for src_i, src_name in enumerate(selected, start=1):
-                adapter = _build_adapter(src_name, cfg_sources, seed, token, args.include_nc, workdir=workdir, modern_ui_dirs=modern_ui_dirs)
+                adapter = _build_adapter(
+                    src_name, cfg_sources, seed, token, args.include_nc,
+                    workdir=workdir, modern_ui_dirs=modern_ui_dirs,
+                    tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
+                )
                 cur = ckpt.get_source_cursor(src_name) if args.resume else {"row_idx": -1, "shard_idx": 0, "total_processed": 0}
                 skip = int(cur.get("row_idx", -1)) + 1
                 cap = args.samples_per_source or int(cfg_sources[src_name].get("target_count", 1000))

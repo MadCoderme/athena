@@ -87,12 +87,18 @@ class TakumiWorkerClient:
         want_paint_tree: bool = True,
         want_svg: bool = False,
         asset_root: Optional[str | Path] = None,
+        auto_height: bool = False,
+        min_height: int = 360,
+        max_height: int = 1200,
     ) -> dict[str, Any]:
         return self._request(
             {
                 "html": html,
                 "width": int(width),
                 "height": int(height),
+                "auto_height": bool(auto_height),
+                "min_height": int(min_height),
+                "max_height": int(max_height),
                 "output_png_path": str(output_png_path) if output_png_path else None,
                 "save_512_png_path": str(save_512_png_path) if save_512_png_path else None,
                 "want_paint_tree": want_paint_tree,
@@ -552,16 +558,41 @@ def compile_and_verify_records(
             native_png = previews_dir / rec.source_name / f"{rec.sample_id}.png"
             png_512 = previews_dir / rec.source_name / f"{rec.sample_id}_512.png"
 
+            # Smart viewport framing: full pages -> 1280x800, standalone components -> 1024xauto clamped [360, 1200]
+            use_auto_h = False
+            render_w = rec.width or 512
+            render_h = rec.height
+            if rec.code_format == "html_tailwind":
+                meta = {}
+                try:
+                    meta = json.loads(rec.raw_metadata_json or "{}")
+                except Exception:
+                    meta = {}
+                if meta.get("is_full_page") is True:
+                    render_w, render_h = 1280, 800
+                elif meta.get("is_full_page") is False or (rec.height == 0):
+                    render_w, render_h = 1024, 0
+                    use_auto_h = True
+                elif render_h <= 0:
+                    render_w, render_h = 1024, 0
+                    use_auto_h = True
+
             t0 = time.monotonic()
             resp = worker.render(
                 html=rec.canonical_code,
-                width=rec.width or 512,
-                height=rec.height or 512,
+                width=render_w,
+                height=render_h,
                 output_png_path=native_png,
                 save_512_png_path=png_512,
                 want_paint_tree=True,
                 asset_root=wd / "assets",
+                auto_height=use_auto_h,
+                min_height=360,
+                max_height=1200,
             )
+            if resp.get("ok") and resp.get("height"):
+                rec.width = int(resp.get("width") or render_w)
+                rec.height = int(resp["height"])
             render_ms_total += (time.monotonic() - t0) * 1000.0
             render_n += 1
 
