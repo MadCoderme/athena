@@ -132,10 +132,10 @@ sources:
   tailwind_oss:
     enabled: true
     priority: "P0"
-    hf_id: "oss:hyperui+tailblocks+tailwind-landing+flowbite+play-tailwind"
+    hf_id: "oss:hyperui+flowbite+tailwind-landing+play-tailwind"
     origin_type: "human_authored"
     license_tier: "permissive"
-    license_note: "MIT/Apache-2.0 static HTML+Tailwind v4 OSS components & full landing pages"
+    license_note: "MIT/Apache-2.0 static HTML+Tailwind v4 OSS hero/pricing/bento/stats/dashboard/CTA components & full pages (tailblocks dropped)"
     domain: "ui_web"
     target_count: 1000
     auto_clone: true

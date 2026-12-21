@@ -28,13 +28,6 @@ DEFAULT_OSS_REPOS = [
         "is_full_page": False,
     },
     {
-        "name": "tailblocks",
-        "url": "https://github.com/mertJF/tailblocks.git",
-        "license": "MIT",
-        "globs": ["src/blocks/**/*.js"],
-        "is_full_page": False,
-    },
-    {
         "name": "flowbite",
         "url": "https://github.com/themesberg/flowbite.git",
         "license": "MIT",
@@ -56,6 +49,82 @@ DEFAULT_OSS_REPOS = [
         "is_full_page": True,
     },
 ]
+
+# High-craft visual categories for HyperUI (skip tiny <details> accordions!)
+_HYPERUI_GOOD_CATS = (
+    "banners", "heroes", "hero", "pricing", "feature", "bento", "stats", "stat",
+    "cta", "header", "footer", "cards", "card", "grid", "dashboard", "testimonial",
+    "announcement", "blog-card", "product-card", "faq", "newsletter",
+)
+_HYPERUI_SKIP_CATS = ("accordion", "breadcrumb", "checkbox", "radio", "select", "toggle", "pagination", "progress", "divider", "badge", "step", "tab", "input", "textarea", "dropdown", "alert")
+
+
+def _normalize_hyperui_html(raw: str) -> tuple[str, bool]:
+    """Extract <body> with its dark-mode classes, flatten dark:* variants, expand size-N -> w-N h-N."""
+    is_dark = bool(re.search(r'<html[^>]*\bclass\s*=\s*["\'][^"\']*\bdark\b', raw, re.IGNORECASE))
+    # Preserve <style> blocks from <head>
+    styles = re.findall(r"<style[\s\S]*?</style>", raw, flags=re.IGNORECASE)
+    # Extract <body> class and inner HTML
+    m_body = re.search(r"<body([^>]*)>([\s\S]*?)</body>", raw, flags=re.IGNORECASE)
+    if m_body:
+        b_attrs, b_inner = m_body.group(1), m_body.group(2)
+        m_cls = re.search(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', b_attrs, re.IGNORECASE)
+        body_cls = (m_cls.group(1) or m_cls.group(2) or "") if m_cls else ""
+        if "dark:" in body_cls and "dark" in body_cls:
+            is_dark = True
+        # Remove max-w-*/mx-auto from outer body wrapper so background fills edge-to-edge cleanly!
+        outer_bg = " ".join(t for t in body_cls.split() if not t.startswith(("max-w-", "mx-auto")))
+        raw_frag = f'<div class="{outer_bg} w-full"><div class="mx-auto max-w-3xl w-full">{b_inner}</div></div>'
+    else:
+        raw_frag = raw
+
+    frag = _clean_static_html(raw_frag)
+    # Convert <details> -> <div data-open="1"> and <summary> -> <div> so Takumi displays content visibly
+    frag = re.sub(r"<details\b", "<div", frag, flags=re.IGNORECASE)
+    frag = re.sub(r"</details>", "</div>", frag, flags=re.IGNORECASE)
+    frag = re.sub(r"<summary\b", "<div", frag, flags=re.IGNORECASE)
+    frag = re.sub(r"</summary>", "</div>", frag, flags=re.IGNORECASE)
+    # Expand Tailwind v4 `size-N` -> `w-N h-N` inside class attributes
+    frag = re.sub(
+        r'\bclass\s*=\s*"([^"]*)"',
+        lambda m: f'class="{_rewrite_tw_classes(m.group(1), is_dark)}"',
+        frag,
+    )
+    if is_dark and "bg-gray-900" not in frag[:180] and "bg-slate-900" not in frag[:180] and "bg-zinc-900" not in frag[:180]:
+        frag = f'<div class="bg-gray-900 text-white w-full">{frag}</div>'
+    out = ("\n".join(styles) + "\n" + frag).strip() if styles else frag
+    return out, is_dark
+
+
+def _rewrite_tw_classes(cls_str: str, is_dark: bool) -> str:
+    tokens = cls_str.split()
+    out: list[str] = []
+    # Collect dark-mode overrides so we can replace matching light prefixes cleanly
+    dark_overrides: list[str] = []
+    if is_dark:
+        for t in tokens:
+            if t.startswith("dark:"):
+                dark_overrides.append(t[5:])
+    override_prefixes = {d.split("-")[0] + "-" for d in dark_overrides if "-" in d}
+    for t in tokens:
+        if t.startswith("dark:"):
+            if is_dark:
+                t = t[5:]
+            else:
+                continue
+        elif is_dark and any(t.startswith(p) for p in override_prefixes) and t not in dark_overrides:
+            # Skip light bg-white / text-gray-900 when overridden by dark:bg-gray-900 / dark:text-white
+            if t.startswith(("bg-", "text-", "border-")):
+                continue
+        # Expand size-N -> w-N h-N
+        m_sz = re.match(r"^size-([a-z0-9.\[\]]+)$", t)
+        if m_sz:
+            v = m_sz.group(1)
+            out.append(f"w-{v}")
+            out.append(f"h-{v}")
+        else:
+            out.append(t)
+    return " ".join(out)
 
 
 def _clean_static_html(raw: str) -> str:
@@ -219,12 +288,23 @@ class TailwindOSSAdapter(BaseSourceAdapter):
 
                 for fp in matched_files:
                     rel = str(fp.relative_to(rdir))
+                    rel_low = rel.lower()
+                    # Prioritize high-craft marketing/dashboard sections in HyperUI (skip tiny form controls & accordions)
+                    if repo["name"] == "hyperui":
+                        if any(sk in rel_low for sk in _HYPERUI_SKIP_CATS):
+                            continue
+                        if not any(gk in rel_low for gk in _HYPERUI_GOOD_CATS):
+                            continue
                     raw = fp.read_text(encoding="utf-8", errors="ignore")
+                    is_dark = False
                     if fp.suffix == ".js":
                         html = _extract_html_from_tailblocks_js(raw)
                         htmls = [html] if html else []
                     elif fp.suffix == ".md":
                         htmls = _extract_html_fences_from_md(raw)[:2]
+                    elif repo["name"] == "hyperui":
+                        h_norm, is_dark = _normalize_hyperui_html(raw)
+                        htmls = [h_norm]
                     else:
                         htmls = [_clean_static_html(raw)]
 
@@ -242,6 +322,7 @@ class TailwindOSSAdapter(BaseSourceAdapter):
                                 "license": repo.get("license", "MIT"),
                                 "html": h,
                                 "is_full_page": is_full,
+                                "color_scheme": "dark" if is_dark else "light",
                                 "prompt": f"Build a modern Tailwind CSS {repo['name']}: {label_rel} ({'full page' if is_full else 'component'}).",
                             }
                         )
@@ -278,7 +359,7 @@ class TailwindOSSAdapter(BaseSourceAdapter):
             if row_idx < skip_rows:
                 continue
             is_full = bool(ent["is_full_page"])
-            w, h = (1280, 800) if is_full else (1024, 0)
+            w, h = (1280, 800) if is_full else (960, 0)
             rec = CanonicalRecord(
                 sample_id=self.make_id(ent["item_id"]),
                 source_name=self.source_name,
@@ -294,7 +375,12 @@ class TailwindOSSAdapter(BaseSourceAdapter):
                 code_format="html_tailwind",
                 canonical_code=ent["html"],
                 raw_metadata_json=json.dumps(
-                    {"repo": ent["repo"], "rel_path": ent["rel_path"], "is_full_page": is_full},
+                    {
+                        "repo": ent["repo"],
+                        "rel_path": ent["rel_path"],
+                        "is_full_page": is_full,
+                        "color_scheme": ent.get("color_scheme", "light"),
+                    },
                     ensure_ascii=False,
                 ),
                 width=w,

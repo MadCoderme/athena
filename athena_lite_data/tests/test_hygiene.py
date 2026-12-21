@@ -320,11 +320,12 @@ def test_tailwind_oss_unique_ids_and_round_robin(tmp_path):
             + "</section>); }",
             encoding="utf-8",
         )
-    # Mock hyperui
-    hd = repos / "hyperui" / "public" / "examples" / "marketing"
+    # Mock hyperui high-value hero (NOT skipped accordion!)
+    hd = repos / "hyperui" / "public" / "examples" / "marketing" / "heroes"
     hd.mkdir(parents=True)
-    (hd / "hero.html").write_text(
-        "<section class=\"p-8 bg-white\"><h1>Hero</h1>" + "<p>HyperUI sample text padding.</p>" * 5 + "</section>",
+    (hd / "1.html").write_text(
+        '<html class="dark"><body class="bg-gray-900"><section class="p-8 bg-white dark:bg-gray-900 text-gray-900 dark:text-white">'
+        "<h1>Hero</h1>" + "<p>HyperUI sample text padding.</p>" * 5 + "</section></body></html>",
         encoding="utf-8",
     )
     # Mock flowbite
@@ -348,13 +349,15 @@ def test_tailwind_oss_unique_ids_and_round_robin(tmp_path):
         repos_root=repos,
     )
     recs = [r for _, r in ad.iter_records(max_samples=10)]
-    assert len(recs) == 4
+    assert len(recs) == 2  # tailblocks dropped! only hyperui + flowbite
     # Zero ID collisions!
-    assert len({r.sample_id for r in recs}) == 4
-    assert len({r.source_item_id for r in recs}) == 4
-    # First 3 records come from 3 DISTINCT repos via round-robin!
-    first_three_repos = {r.source_split for r in recs[:3]}
-    assert first_three_repos == {"flowbite", "hyperui", "tailblocks"}, f"Expected balanced round-robin, got {first_three_repos}"
+    assert len({r.sample_id for r in recs}) == 2
+    assert len({r.source_item_id for r in recs}) == 2
+    # Both distinct repos present & hyperui dark-mode flattened!
+    first_two_repos = {r.source_split for r in recs}
+    assert first_two_repos == {"flowbite", "hyperui"}, f"Expected hyperui+flowbite, got {first_two_repos}"
+    hui = next(r for r in recs if r.source_split == "hyperui")
+    assert "bg-gray-900" in hui.canonical_code and "dark:bg-gray-900" not in hui.canonical_code
 
 
 

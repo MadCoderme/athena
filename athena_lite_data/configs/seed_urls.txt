@@ -1,21 +1,14 @@
-# Curated URL seed list for Athena Lite Playwright Live-Site Section Extractor
-# Format: one https:// URL per line (# comments and blank lines ignored).
+# Curated 10-URL pilot seed list for Athena Lite Playwright Live-Site Section Extractor
 # Strictly tagged license_tier = "private_reference" (private repo only — never mixed into permissive shards!).
-#
-# Suggested discovery directories:
-#   - https://minimal.gallery
-#   - https://godly.website
-#   - https://land-book.com
-#   - https://onepagelove.com
-#
-# Add your curated 10+ pilot URLs below before running on Kaggle:
-# https://linear.app
-# https://stripe.com
-# https://vercel.com
-# https://raycast.com
-# https://resend.com
-# https://cal.com
-# https://supabase.com
-# https://framer.com
-# https://notion.so
-# https://loom.com
+# Respects robots.txt with polite 2s rate-limiting.
+
+https://linear.app
+https://resend.com
+https://raycast.com
+https://cal.com
+https://supabase.com
+https://vercel.com
+https://stripe.com
+https://tailwindui.com
+https://dub.co
+https://mintlify.com

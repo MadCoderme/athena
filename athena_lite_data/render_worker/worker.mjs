@@ -567,13 +567,16 @@ async function handleRenderJob(req) {
   const { html: resolved, images: mountedImages } = collectMountedAssets(fontNormalized, req.asset_root || null);
   const renderInput = mirrorClassToTw(wrapSvgIfNeeded(resolved, width, height || 800));
   const imgOpt = mountedImages.length > 0 ? { images: mountedImages } : {};
+  const cssOpt = Array.isArray(req.css) && req.css.length > 0 ? { css: req.css } : (typeof req.css === "string" && req.css.trim() ? { css: [req.css] } : {});
+  const schemeOpt = req.color_scheme === "dark" ? { colorScheme: "dark" } : {};
+  const commonOpt = { ...imgOpt, ...cssOpt, ...schemeOpt };
 
   const run = async () => {
     // Tight fitted auto-height for standalone components (clamped to [minH, maxH] — no giant empty voids!)
     if (autoHeight) {
       let measureTree = null;
       try {
-        measureTree = await painter.paint(renderInput, { width, ...imgOpt });
+        measureTree = await painter.paint(renderInput, { width, ...commonOpt });
         const contentH = Math.ceil(measureTree.height || minH);
         height = Math.max(minH, Math.min(maxH, contentH));
       } finally {
@@ -586,7 +589,7 @@ async function handleRenderJob(req) {
         width,
         height,
         format: "png",
-        ...imgOpt,
+        ...commonOpt,
       });
       if (req.output_png_path) {
         fs.mkdirSync(path.dirname(req.output_png_path), { recursive: true });
@@ -611,14 +614,14 @@ async function handleRenderJob(req) {
 
     let svg = null;
     if (req.want_svg) {
-      svg = await renderer.renderSvg(renderInput, { width, height, ...imgOpt });
+      svg = await renderer.renderSvg(renderInput, { width, height, ...commonOpt });
     }
 
     let paintTreeSummary = null;
     if (req.want_paint_tree) {
       let tree = null;
       try {
-        tree = await painter.paint(renderInput, { width, height, ...imgOpt });
+        tree = await painter.paint(renderInput, { width, height, ...commonOpt });
         paintTreeSummary = summarizePaintTree(tree, width, height, rawHtml);
       } finally {
         if (tree) {

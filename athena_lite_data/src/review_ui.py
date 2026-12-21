@@ -149,6 +149,7 @@ def _render_html_shell(
   <div class="tabs">
     <button class="tab-btn active" id="tab-valid" onclick="setTab('valid')">Valid Designs (0)</button>
     <button class="tab-btn quar-tab" id="tab-quar" onclick="setTab('quar')">Quarantined (0)</button>
+    <button class="tab-btn" id="btn-ov-toggle" onclick="togglePaintOverlay()">Toggle Paint-Tree Overlay</button>
   </div>
   <div class="sub" id="view-note">Default view shows ONLY compiled valid designs.</div>
 </div>
@@ -166,7 +167,14 @@ try {{ decisions = JSON.parse(localStorage.getItem(STORE_KEY) || "{{}}"); }} cat
 let activeTab = "valid";
 let activeSource = "ALL";
 let activeReason = "ALL";
+let showPaintOverlay = false;
 let focusIdx = 0;
+
+function togglePaintOverlay() {{
+  showPaintOverlay = !showPaintOverlay;
+  document.getElementById("btn-ov-toggle").classList.toggle("active", showPaintOverlay);
+  renderAll();
+}}
 
 function visibleItems() {{
   return ITEMS.filter(it => {{
@@ -271,12 +279,14 @@ function cardHtml(it, idx) {{
   const badges = [
     `<span class="badge">${{it.source_name}}</span>`,
     `<span class="badge">${{it.origin_type}}</span>`,
-    `<span class="badge ${{it.license_tier === 'research_nc' ? 'nc' : ''}}">${{it.license_tier}}</span>`,
+    `<span class="badge ${{it.license_tier === 'research_nc' || it.license_tier === 'private_reference' ? 'nc' : ''}}">${{it.license_tier}}</span>`,
     `<span class="badge">${{it.token_count}} tok</span>`,
     `<span class="badge">${{it.width}}x${{it.height}}</span>`,
+    it.ssim !== undefined && it.ssim >= 0 ? `<span class="badge" style="background:#064e3b;color:#6ee7b7;">SSIM ${{it.ssim.toFixed(3)}}</span>` : "",
     `<span class="badge ${{it.bucket !== 'accepted' ? 'warn' : ''}}">${{it.reason_code}}</span>`,
   ].join("");
-  const img2 = it.overlay_uri ? `<img src="${{it.overlay_uri}}" title="Overlay / Mask" />` : "";
+  const rightUri = (showPaintOverlay && it.paint_overlay_uri) ? it.paint_overlay_uri : it.overlay_uri;
+  const img2 = rightUri ? `<img src="${{rightUri}}" title="${{it.right_label || 'Takumi Re-render / Overlay'}}" />` : "";
   const imgsCls = img2 ? "imgs" : "imgs single";
   const tagsHtml = STYLES.map(s =>
     `<button class="tag-btn ${{d.style_tags.includes(s.id) ? 'active' : ''}}" onclick="toggleTag('${{it.sample_id}}','${{s.id}}')">${{s.shortcut ? s.shortcut+':' : ''}}${{s.label}}</button>`
@@ -374,6 +384,11 @@ def _build_cards(records: list[CanonicalRecord], workdir: Path, prefer_512: bool
         p_main = workdir / (r.preview_512_path if prefer_512 and r.preview_512_path else r.preview_native_path) if (r.preview_native_path or r.preview_512_path) else None
         p_ov = workdir / r.overlay_path if r.overlay_path else None
         meta_line = f"{r.source_item_id} · task={r.task_type} · subs={len(json.loads(r.font_substitutions_json or '[]'))}"
+        try:
+            hyg = json.loads(r.hygiene_details_json or "{}")
+            ssim_val = float(hyg["chromium_ssim"]) if "chromium_ssim" in hyg else -1.0
+        except Exception:
+            ssim_val = -1.0
         cards.append(
             {
                 "sample_id": r.sample_id,
@@ -387,8 +402,11 @@ def _build_cards(records: list[CanonicalRecord], workdir: Path, prefer_512: bool
                 "reason_code": r.reason_code,
                 "prompt": r.prompt[:240],
                 "meta_line": meta_line,
+                "ssim": ssim_val,
+                "right_label": "Takumi Re-render" if ssim_val >= 0 else "Overlay / Paint-Tree",
                 "img_uri": _img_to_data_uri(p_main),
                 "overlay_uri": _img_to_data_uri(p_ov),
+                "paint_overlay_uri": "",
             }
         )
     return cards

@@ -90,6 +90,8 @@ class TakumiWorkerClient:
         auto_height: bool = False,
         min_height: int = 360,
         max_height: int = 1200,
+        css: Optional[list[str]] = None,
+        color_scheme: str = "light",
     ) -> dict[str, Any]:
         return self._request(
             {
@@ -104,6 +106,8 @@ class TakumiWorkerClient:
                 "want_paint_tree": want_paint_tree,
                 "want_svg": want_svg,
                 "asset_root": str(asset_root) if asset_root else None,
+                "css": css or [],
+                "color_scheme": color_scheme,
             }
         )
 
@@ -562,19 +566,21 @@ def compile_and_verify_records(
             use_auto_h = False
             render_w = rec.width or 512
             render_h = rec.height
+            color_scheme = "light"
             if rec.code_format == "html_tailwind":
                 meta = {}
                 try:
                     meta = json.loads(rec.raw_metadata_json or "{}")
                 except Exception:
                     meta = {}
+                color_scheme = str(meta.get("color_scheme") or "light")
                 if meta.get("is_full_page") is True:
                     render_w, render_h = 1280, 800
                 elif meta.get("is_full_page") is False or (rec.height == 0):
-                    render_w, render_h = 1024, 0
+                    render_w, render_h = min(960, rec.width or 960), 0
                     use_auto_h = True
                 elif render_h <= 0:
-                    render_w, render_h = 1024, 0
+                    render_w, render_h = 960, 0
                     use_auto_h = True
 
             t0 = time.monotonic()
@@ -587,8 +593,9 @@ def compile_and_verify_records(
                 want_paint_tree=True,
                 asset_root=wd / "assets",
                 auto_height=use_auto_h,
-                min_height=360,
+                min_height=220,
                 max_height=1200,
+                color_scheme=color_scheme,
             )
             if resp.get("ok") and resp.get("height"):
                 rec.width = int(resp.get("width") or render_w)
