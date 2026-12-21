@@ -125,8 +125,25 @@ function rewriteFontsForRender(html) {
   return { html: replaced, substitutions };
 }
 
-function resolveLocalAssetsForRender(html) {
-  return html.replace(/asset:\/\/([a-zA-Z0-9_./-]+)/g, (match, ref) => {
+function collectMountedAssets(html, assetRoot) {
+  const images = [];
+  const seen = new Set();
+  const re = /asset:\/\/([a-zA-Z0-9_./-]+)/g;
+  let m;
+  const resolvedHtml = html.replace(re, (match, ref) => {
+    // Reject path traversal
+    if (ref.includes("..")) return match;
+    if (assetRoot) {
+      const diskPath = path.join(assetRoot, ref);
+      if (diskPath.startsWith(path.resolve(assetRoot)) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+        if (!seen.has(match)) {
+          seen.add(match);
+          images.push({ src: match, data: fs.readFileSync(diskPath) });
+        }
+        // Keep exact `asset://...` src so Takumi resolves it from `images`!
+        return match;
+      }
+    }
     const name = ref.startsWith("icon/") ? ref.slice(5) : ref;
     if (LOCAL_ICONS.has(name)) {
       return LOCAL_ICONS.get(name).dataUri;
@@ -136,6 +153,7 @@ function resolveLocalAssetsForRender(html) {
     }
     return match;
   });
+  return { html: resolvedHtml, images };
 }
 
 function wrapSvgIfNeeded(markup, width, height) {
@@ -542,8 +560,9 @@ async function handleRenderJob(req) {
   }
 
   const { html: fontNormalized, substitutions } = rewriteFontsForRender(rawHtml);
-  const resolved = resolveLocalAssetsForRender(fontNormalized);
+  const { html: resolved, images: mountedImages } = collectMountedAssets(fontNormalized, req.asset_root || null);
   const renderInput = mirrorClassToTw(wrapSvgIfNeeded(resolved, width, height));
+  const imgOpt = mountedImages.length > 0 ? { images: mountedImages } : {};
 
   const run = async () => {
     let pngBuffer = null;
@@ -552,6 +571,7 @@ async function handleRenderJob(req) {
         width,
         height,
         format: "png",
+        ...imgOpt,
       });
       if (req.output_png_path) {
         fs.mkdirSync(path.dirname(req.output_png_path), { recursive: true });
@@ -576,14 +596,14 @@ async function handleRenderJob(req) {
 
     let svg = null;
     if (req.want_svg) {
-      svg = await renderer.renderSvg(renderInput, { width, height });
+      svg = await renderer.renderSvg(renderInput, { width, height, ...imgOpt });
     }
 
     let paintTreeSummary = null;
     if (req.want_paint_tree) {
       let tree = null;
       try {
-        tree = await painter.paint(renderInput, { width, height });
+        tree = await painter.paint(renderInput, { width, height, ...imgOpt });
         paintTreeSummary = summarizePaintTree(tree, width, height, rawHtml);
       } finally {
         if (tree) {

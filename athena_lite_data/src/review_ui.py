@@ -108,6 +108,23 @@ def _render_html_shell(
   .tag-btn {{ font-size: 10px; padding: 2px 6px; border-radius: 999px; background: #0f172a; color: #94a3b8; border: 1px solid #334155; }}
   .tag-btn.active {{ background: #1d4ed8; color: #fff; border-color: #60a5fa; }}
   .extra {{ padding: 12px 24px 0; }}
+  .nav-bar {{
+    padding: 12px 24px 0; display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: center; gap: 12px;
+  }}
+  .tabs {{ display: flex; gap: 8px; align-items: center; }}
+  .tab-btn {{
+    padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;
+    background: #1e293b; color: #cbd5e1; border: 1px solid var(--border);
+  }}
+  .tab-btn.active {{ background: #0284c7; color: #ffffff; border-color: #38bdf8; }}
+  .tab-btn.quar-tab.active {{ background: #7f1d1d; border-color: #ef4444; }}
+  .pills {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px 24px 0; }}
+  .pill {{
+    font-size: 11px; padding: 4px 10px; border-radius: 999px; background: #111827;
+    color: #94a3b8; border: 1px solid var(--border); cursor: pointer; font-weight: 600;
+  }}
+  .pill.active {{ background: #1e3a5f; color: #e0f2fe; border-color: #38bdf8; }}
   pre {{ background: #020617; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow: auto; font-size: 11px; color: #cbd5e1; max-height: 280px; }}
   .kbd {{ background: #0f172a; border: 1px solid #334155; padding: 1px 5px; border-radius: 3px; font-size: 10px; }}
 </style>
@@ -128,6 +145,15 @@ def _render_html_shell(
   </div>
 </header>
 {f'<div class="extra">{extra_header_html}</div>' if extra_header_html else ''}
+<div class="nav-bar">
+  <div class="tabs">
+    <button class="tab-btn active" id="tab-valid" onclick="setTab('valid')">Valid Designs (0)</button>
+    <button class="tab-btn quar-tab" id="tab-quar" onclick="setTab('quar')">Quarantined (0)</button>
+  </div>
+  <div class="sub" id="view-note">Default view shows ONLY compiled valid designs.</div>
+</div>
+<div class="pills" id="source-pills"></div>
+<div class="pills" id="reason-pills" style="display:none;"></div>
 <main class="grid" id="grid"></main>
 <script>
 const GATE = {json.dumps(gate)};
@@ -137,7 +163,67 @@ const STORE_KEY = "athena_lite_decisions_" + GATE;
 
 let decisions = {{}};
 try {{ decisions = JSON.parse(localStorage.getItem(STORE_KEY) || "{{}}"); }} catch {{ decisions = {{}}; }}
+let activeTab = "valid";
+let activeSource = "ALL";
+let activeReason = "ALL";
 let focusIdx = 0;
+
+function visibleItems() {{
+  return ITEMS.filter(it => {{
+    const isValid = it.bucket === "accepted";
+    if (activeTab === "valid" && !isValid) return false;
+    if (activeTab === "quar" && isValid) return false;
+    if (activeSource !== "ALL" && it.source_name !== activeSource) return false;
+    if (activeTab === "quar" && activeReason !== "ALL" && it.reason_code !== activeReason) return false;
+    return true;
+  }});
+}}
+function setTab(tab) {{
+  activeTab = tab;
+  activeReason = "ALL";
+  focusIdx = 0;
+  document.getElementById("tab-valid").classList.toggle("active", tab === "valid");
+  document.getElementById("tab-quar").classList.toggle("active", tab === "quar");
+  document.getElementById("reason-pills").style.display = tab === "quar" ? "flex" : "none";
+  document.getElementById("view-note").textContent =
+    tab === "valid"
+      ? "Showing compiled valid designs only (compare side-by-side by source)."
+      : "Collapsed quarantine tab: audit H1/H3/H4/H5/H6/H7/H8 defects or press F on false positives.";
+  renderFilters();
+  renderAll();
+}}
+function setSource(src) {{
+  activeSource = src; focusIdx = 0; renderFilters(); renderAll();
+}}
+function setReason(rsn) {{
+  activeReason = rsn; focusIdx = 0; renderFilters(); renderAll();
+}}
+function renderFilters() {{
+  const validCount = ITEMS.filter(x => x.bucket === "accepted").length;
+  const quarCount = ITEMS.length - validCount;
+  document.getElementById("tab-valid").textContent = `Valid Designs (${{validCount}})`;
+  document.getElementById("tab-quar").textContent = `Quarantined (${{quarCount}})`;
+
+  const tabPool = ITEMS.filter(x => activeTab === "valid" ? x.bucket === "accepted" : x.bucket !== "accepted");
+  const srcCounts = {{}};
+  for (const it of tabPool) srcCounts[it.source_name] = (srcCounts[it.source_name] || 0) + 1;
+  const srcNames = Object.keys(srcCounts).sort();
+  document.getElementById("source-pills").innerHTML =
+    `<button class="pill ${{activeSource === 'ALL' ? 'active' : ''}}" onclick="setSource('ALL')">All Sources (${{tabPool.length}})</button>` +
+    srcNames.map(s => `<button class="pill ${{activeSource === s ? 'active' : ''}}" onclick="setSource('${{s}}')">${{s}} (${{srcCounts[s]}})</button>`).join("");
+
+  if (activeTab === "quar") {{
+    const rsnCounts = {{}};
+    for (const it of tabPool) {{
+      if (activeSource !== "ALL" && it.source_name !== activeSource) continue;
+      rsnCounts[it.reason_code] = (rsnCounts[it.reason_code] || 0) + 1;
+    }}
+    const rsnNames = Object.keys(rsnCounts).sort();
+    document.getElementById("reason-pills").innerHTML =
+      `<button class="pill ${{activeReason === 'ALL' ? 'active' : ''}}" onclick="setReason('ALL')">All Reasons</button>` +
+      rsnNames.map(r => `<button class="pill ${{activeReason === r ? 'active' : ''}}" onclick="setReason('${{r}}')">${{r}} (${{rsnCounts[r]}})</button>`).join("");
+  }}
+}}
 
 function getDec(id) {{
   if (!decisions[id]) decisions[id] = {{ decision: "", style_tags: [], false_positive: false, note: "" }};
@@ -215,20 +301,29 @@ function cardHtml(it, idx) {{
   </div>`;
 }}
 function renderAll() {{
-  document.getElementById("grid").innerHTML = ITEMS.map((it, i) => cardHtml(it, i)).join("");
+  const vis = visibleItems();
+  if (!vis.length) {{
+    document.getElementById("grid").innerHTML =
+      `<div style="grid-column:1/-1;padding:40px;text-align:center;color:#94a3b8;font-size:14px;">No items in this view. Switch tabs or clear source filters.</div>`;
+  }} else {{
+    document.getElementById("grid").innerHTML = vis.map((it, i) => cardHtml(it, i)).join("");
+  }}
   updateStats();
 }}
 function renderCard(id) {{
-  const idx = ITEMS.findIndex(x => x.sample_id === id);
+  const vis = visibleItems();
+  const idx = vis.findIndex(x => x.sample_id === id);
   if (idx < 0) return;
   const el = document.getElementById("card-" + id);
-  if (el) el.outerHTML = cardHtml(ITEMS[idx], idx);
+  if (el) el.outerHTML = cardHtml(vis[idx], idx);
 }}
 function setFocus(idx) {{
-  const old = ITEMS[focusIdx];
-  focusIdx = Math.max(0, Math.min(ITEMS.length - 1, idx));
+  const vis = visibleItems();
+  if (!vis.length) return;
+  const old = vis[focusIdx];
+  focusIdx = Math.max(0, Math.min(vis.length - 1, idx));
   if (old) renderCard(old.sample_id);
-  const cur = ITEMS[focusIdx];
+  const cur = vis[focusIdx];
   if (cur) renderCard(cur.sample_id);
 }}
 function exportDecisions() {{
@@ -249,11 +344,12 @@ function resetAll() {{
   save(); renderAll();
 }}
 document.addEventListener("keydown", (e) => {{
-  if (!ITEMS.length) return;
-  const cur = ITEMS[focusIdx];
+  const vis = visibleItems();
+  if (!vis.length) return;
+  const cur = vis[focusIdx] || vis[0];
   const k = e.key.toLowerCase();
-  if (k === "arrowright" || k === "j") {{ setFocus(focusIdx + 1); document.getElementById("card-" + ITEMS[focusIdx].sample_id)?.scrollIntoView({{block: "center", behavior: "smooth"}}); }}
-  else if (k === "arrowleft" || k === "k") {{ setFocus(focusIdx - 1); document.getElementById("card-" + ITEMS[focusIdx].sample_id)?.scrollIntoView({{block: "center", behavior: "smooth"}}); }}
+  if (k === "arrowright" || k === "j") {{ setFocus(focusIdx + 1); document.getElementById("card-" + vis[focusIdx].sample_id)?.scrollIntoView({{block: "center", behavior: "smooth"}}); }}
+  else if (k === "arrowleft" || k === "k") {{ setFocus(focusIdx - 1); document.getElementById("card-" + vis[focusIdx].sample_id)?.scrollIntoView({{block: "center", behavior: "smooth"}}); }}
   else if (k === "a") setDecision(cur.sample_id, "keep");
   else if (k === "r") setDecision(cur.sample_id, "reject");
   else if (k === "g") setDecision(cur.sample_id, "gold");
@@ -263,6 +359,8 @@ document.addEventListener("keydown", (e) => {{
     if (st) toggleTag(cur.sample_id, st.id);
   }}
 }});
+// Default to Valid Designs tab; auto-note count
+renderFilters();
 renderAll();
 </script>
 </body>

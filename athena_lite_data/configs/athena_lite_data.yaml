@@ -73,10 +73,13 @@ sources:
     hf_id: "InternSVG/SAgoge"
     origin_type: "human_authored"
     license_tier: "permissive"
-    license_note: "apache-2.0 repo (mixed underlying sources; tag per-source)"
+    license_note: "apache-2.0 repo (stage2 illustration + icon shards only; skips stage1/chem!)"
     domain: "vector_illustration"
     target_count: 10000
-    max_chemistry_ratio: 0.05
+    min_colors: 2
+    data_files:
+      - "stage2/illustration/text2svg/text2svg_alpaca.jsonl"
+      - "stage2/icon/generation/text2svg/text2svg_alpaca.jsonl"
     exclude_datasets: ["InternSVG/SArena"]
 
   svgrepo:
@@ -85,10 +88,11 @@ sources:
     hf_id: "nyuuzyou/svgrepo"
     origin_type: "human_authored"
     license_tier: "permissive"
-    license_note: "Mixed open icon/vector licenses (MIT/Apache/CC0/CC-BY)"
+    license_note: "Mixed open icon/vector licenses (cc0/apache permissive splits; multi-color filter)"
     domain: "vector_icon"
     target_count: 6000
     max_primitives: 350
+    min_colors: 2
 
   datikz:
     enabled: true
@@ -134,6 +138,17 @@ sources:
     license_note: "cc-by-nc-4.0 (research only!)"
     domain: "vector_emblem"
     target_count: 2000
+
+  modern_ui_repo:
+    enabled: true
+    priority: "P0"
+    hf_id: "local:modern_ui_samples"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "MIT/Apache-2.0 local curated HTML+Tailwind UI & poster directories"
+    domain: "ui_web"
+    target_count: 5000
+    local_dirs: []  # Defaults to assets/modern_ui_samples; override via --modern-ui-dir
 
   code_replay:
     enabled: false  # Optional 5-10% clean code replay for Mini-CPT

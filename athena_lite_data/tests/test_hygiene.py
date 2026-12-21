@@ -155,3 +155,77 @@ def test_class_mirrored_to_tw_layout_positions(tmp_path, worker):
     assert runs[0]["x"] >= 210, f"class='absolute left-[220px]' collapsed to x={runs[0]['x']} (tw mirror failed!)"
     assert runs[0]["y"] >= 70, f"class='absolute top-[80px]' collapsed to y={runs[0]['y']} (tw mirror failed!)"
 
+
+def test_webdev_pref_object_code_jsx_extraction():
+    from athena_lite_data.src.adapters.webdev_pref import _parse_winner_turn
+    conv = [
+        {"role": "user", "content": [{"type": "text", "text": "Minimal portfolio hero"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Here is your page."}],
+            "object": {
+                "title": "Minimal Portfolio",
+                "code": (
+                    "import { useState } from 'react';\n"
+                    "export default function Page() {\n"
+                    "  return (<div className=\"p-8 bg-slate-900 text-white\"><h1 className=\"text-4xl\">Hello</h1></div>);\n"
+                    "}"
+                ),
+            },
+        },
+    ]
+    prompt, fmt, code, title, _ = _parse_winner_turn(conv)
+    assert prompt == "Minimal portfolio hero"
+    assert title == "Minimal Portfolio"
+    assert fmt == "html_tailwind"
+    assert code is not None and 'class="p-8 bg-slate-900 text-white"' in code
+
+
+def test_modern_ui_repo_starter_samples_compile(tmp_path, worker, tok):
+    from athena_lite_data.src.adapters.modern_ui_repo import ModernUIRepoAdapter
+    from athena_lite_data.src.compile_and_verify import compile_and_verify_records
+    from athena_lite_data.src.review_ui import write_gate_a_smoke_sheet
+
+    adapter = ModernUIRepoAdapter({
+        "hf_id": "local:modern_ui_samples",
+        "origin_type": "human_authored",
+        "license_tier": "permissive",
+        "license_note": "MIT",
+        "domain": "ui_web",
+        "target_count": 20,
+    })
+    assert adapter.probe_schema().status == "ok"
+    recs = [r for _, r in adapter.iter_records(max_samples=10)]
+    assert len(recs) == 4
+    verified = compile_and_verify_records(recs, tmp_path, CFG, worker, tok, make_paint_overlay=True, log_every=1)
+    assert all(r.bucket == Bucket.ACCEPTED.value for r in verified), [(r.source_item_id, r.reason_code, r.hygiene_details_json) for r in verified]
+    sheet = write_gate_a_smoke_sheet(verified, tmp_path, tmp_path / "gate_A.html")
+    html = sheet.read_text(encoding="utf-8")
+    assert 'id="tab-valid"' in html and 'id="tab-quar"' in html and "Valid Designs" in html
+
+
+def test_precompile_token_budget_guard_skips_takumi(tmp_path, worker, tok):
+    from athena_lite_data.src.compile_and_verify import compile_and_verify_records
+    from athena_lite_data.src.schema import CanonicalRecord
+
+    huge = CanonicalRecord(
+        sample_id="huge_test_1",
+        source_name="figma2code",
+        source_dataset_id="xcodemind/Figma2Code",
+        source_item_id="1",
+        source_split="rest",
+        origin_type="human_authored",
+        license_tier="permissive",
+        license_note="MIT",
+        domain="ui_web",
+        canonical_code="<div>" + ("<span>word</span>" * 3000) + "</div>",
+        width=800,
+        height=600,
+    )
+    out = compile_and_verify_records([huge], tmp_path, CFG, worker, tok, log_every=1)
+    assert out[0].bucket == Bucket.QUARANTINED_HYGIENE.value
+    assert out[0].reason_code == ReasonCode.H8_TOKEN_BUDGET.value
+    assert out[0].preview_native_path == "", "Pre-compile guard should NOT have invoked Takumi!"
+    assert json.loads(out[0].hygiene_details_json).get("pre_compile") is True
+
+

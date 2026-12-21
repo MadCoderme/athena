@@ -86,6 +86,7 @@ class TakumiWorkerClient:
         save_512_png_path: Optional[str | Path] = None,
         want_paint_tree: bool = True,
         want_svg: bool = False,
+        asset_root: Optional[str | Path] = None,
     ) -> dict[str, Any]:
         return self._request(
             {
@@ -96,6 +97,7 @@ class TakumiWorkerClient:
                 "save_512_png_path": str(save_512_png_path) if save_512_png_path else None,
                 "want_paint_tree": want_paint_tree,
                 "want_svg": want_svg,
+                "asset_root": str(asset_root) if asset_root else None,
             }
         )
 
@@ -505,6 +507,48 @@ def compile_and_verify_records(
             rec.svg_refit_used = canon.svg_refit_used
             rec.svg_refit_ssim = canon.svg_refit_ssim
 
+            # Pre-compile fast-fail guard (never invoke Takumi on base64 blobs, empty SVGs, or massive outliers!)
+            min_tok = int(cfg_hyg.get("H8_min_tokens", 25))
+            long_max_tok = int(cfg_hyg.get("H8_long_ctx_max_tokens", 4096))
+            pre_fail: Optional[tuple[str, str, dict[str, Any]]] = None
+            if canon.has_base64_raster or canon.has_external_url:
+                pre_fail = (
+                    Bucket.QUARANTINED_HYGIENE.value,
+                    ReasonCode.H3_BASE64_EXT.value,
+                    {"pre_compile": True, "has_base64_raster": canon.has_base64_raster, "external_urls": canon.external_urls},
+                )
+            elif canon.token_count > long_max_tok or canon.token_count < min_tok:
+                pre_fail = (
+                    Bucket.QUARANTINED_HYGIENE.value,
+                    ReasonCode.H8_TOKEN_BUDGET.value,
+                    {"pre_compile": True, "token_count": canon.token_count},
+                )
+            elif rec.code_format == "svg" and canon.svg_empty:
+                pre_fail = (
+                    Bucket.QUARANTINED_HYGIENE.value,
+                    ReasonCode.H7_SVG_GARBAGE.value,
+                    {"pre_compile": True, "svg_empty": True},
+                )
+            if pre_fail is not None:
+                rec.bucket, rec.reason_code, pre_details = pre_fail
+                rec.hygiene_details_json = json.dumps(pre_details)
+                if audit:
+                    audit.log(rec.sample_id, rec.source_name, rec.bucket, rec.reason_code, "pre_compile", {"token_count": rec.token_count})
+                bucket_counts[rec.bucket] += 1
+                reason_counts[rec.reason_code] += 1
+                out.append(rec)
+                avg_ms = round(render_ms_total / render_n, 1) if render_n else 0.0
+                pbar.update(
+                    1,
+                    {
+                        "ok": bucket_counts[Bucket.ACCEPTED.value],
+                        "quar": bucket_counts[Bucket.QUARANTINED_HYGIENE.value],
+                        "err": bucket_counts[Bucket.QUARANTINED_COMPILE_ERROR.value],
+                        "ms": avg_ms,
+                    },
+                )
+                continue
+
             native_png = previews_dir / rec.source_name / f"{rec.sample_id}.png"
             png_512 = previews_dir / rec.source_name / f"{rec.sample_id}_512.png"
 
@@ -516,6 +560,7 @@ def compile_and_verify_records(
                 output_png_path=native_png,
                 save_512_png_path=png_512,
                 want_paint_tree=True,
+                asset_root=wd / "assets",
             )
             render_ms_total += (time.monotonic() - t0) * 1000.0
             render_n += 1

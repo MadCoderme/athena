@@ -1,21 +1,16 @@
-"""Adapter for cyberagent/crello -> canonical layered HTML + Tailwind (exact v4 schema)."""
+"""Adapter for cyberagent/crello mounting REAL bundled layer cutouts (zero grey placeholders!) + Latin filter."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import numpy as np
 
 from ..schema import AuditLogger, Bucket, CanonicalRecord, ReasonCode
-from .base import (
-    BaseSourceAdapter,
-    escape_html,
-    extract_dominant_color,
-    safe_hex_color,
-)
+from .base import BaseSourceAdapter, escape_html, extract_dominant_color, safe_hex_color
 
-# Verified fallback ClassLabel tables from cyberagent/crello v4 (used when streaming metadata lacks names)
 _FALLBACK_TYPES = ["SvgElement", "TextElement", "ImageElement", "ColoredBackground", "SvgMaskElement"]
 _FALLBACK_TEXT_ALIGN = ["", "left", "center", "right"]
 _FALLBACK_FORMATS = [
@@ -64,16 +59,11 @@ def _build_class_label_extractors(ds: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for col in ("type", "text_align", "format", "category", "font"):
         f = feats.get(col)
-        if f is not None:
-            # List/Sequence feature wraps inner ClassLabel in .feature
-            out[col] = getattr(f, "feature", f)
-        else:
-            out[col] = None
+        out[col] = getattr(f, "feature", f) if f is not None else None
     return out
 
 
 def _detect_normalized_coords(lefts: list[Any], tops: list[Any], widths: list[Any], heights: list[Any]) -> bool:
-    """Detect template-level normalized [0,1] coords vs pixel coords (Crello v4 uses pixels)."""
     vals: list[float] = []
     for arr in (lefts, tops, widths, heights):
         for v in arr:
@@ -85,54 +75,25 @@ def _detect_normalized_coords(lefts: list[Any], tops: list[Any], widths: list[An
                     vals.append(abs(fv))
             except Exception:
                 continue
-    if not vals:
-        return False
-    return max(vals) <= 1.5
+    return bool(vals) and max(vals) <= 1.5
 
 
-def _analyze_alpha_shape(img_obj: Any) -> dict[str, Any]:
-    """Fast 1ms alpha-channel shape heuristic on a Crello layer cutout."""
-    if img_obj is None:
-        return {"kind": "solid", "coverage": 1.0, "border_px": 0}
-    try:
-        rgba = img_obj.convert("RGBA").resize((24, 24))
-        arr = np.asarray(rgba, dtype=np.uint8)
-        alpha = arr[:, :, 3]
-        coverage = float((alpha > 30).mean())
-        # Center 40% box
-        center = alpha[7:17, 7:17]
-        center_mean = float(center.mean())
-        # Outer 2px border ring
-        ring = np.concatenate([
-            alpha[:2, :].ravel(),
-            alpha[-2:, :].ravel(),
-            alpha[2:-2, :2].ravel(),
-            alpha[2:-2, -2:].ravel(),
-        ])
-        ring_mean = float(ring.mean())
-        # 4 corners (3x3)
-        corners = np.concatenate([
-            alpha[:3, :3].ravel(),
-            alpha[:3, -3:].ravel(),
-            alpha[-3:, :3].ravel(),
-            alpha[-3:, -3:].ravel(),
-        ])
-        corners_mean = float(corners.mean())
-
-        if center_mean < 35 and ring_mean > 100:
-            # Hollow rectangular frame! Estimate border thickness ratio
-            return {"kind": "frame", "coverage": coverage, "border_frac": 0.04}
-        if corners_mean < 30 and center_mean > 150:
-            return {"kind": "circle", "coverage": coverage, "border_frac": 0.0}
-        if coverage < 0.55:
-            return {"kind": "accent", "coverage": coverage, "border_frac": 0.0}
-        return {"kind": "solid", "coverage": coverage, "border_frac": 0.0}
-    except Exception:
-        return {"kind": "solid", "coverage": 1.0, "border_frac": 0.0}
+def _has_excessive_non_latin(texts: list[Any], max_ratio: float = 0.20) -> bool:
+    """Detect Cyrillic/CJK/Arabic templates (e.g. 5d972ca9) that lack glyphs in Latin-only OFL pack."""
+    letters = 0
+    non_latin = 0
+    for t in texts or []:
+        if not t:
+            continue
+        for ch in str(t):
+            if ch.isalpha():
+                letters += 1
+                if ord(ch) > 0x024F:  # beyond Basic Latin + Latin-1 + Latin Extended-A/B
+                    non_latin += 1
+    return letters > 0 and (non_latin / letters) > max_ratio
 
 
 def _reconstruct_text_lines(text_val: str, line_ids: Any) -> str:
-    """Reinsert `<br/>` line breaks using Crello's per-character `text_line` array."""
     if not text_val:
         return ""
     if not isinstance(line_ids, (list, tuple)) or len(line_ids) != len(text_val) or len(set(line_ids)) <= 1:
@@ -164,19 +125,42 @@ def _pick_first_color(raw: Any, default: str = "") -> str:
     return default
 
 
+def _save_layer_png(img_obj: Any, assets_dir: Optional[Path], item_id: str, idx: int) -> Optional[str]:
+    """Save Crello's bundled PIL layer cutout to `<assets_dir>/<item_id>_<idx>.png` and return `asset://crello/...`."""
+    if img_obj is None or assets_dir is None:
+        return None
+    try:
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{item_id}_{idx}.png"
+        out_fp = assets_dir / fname
+        if not out_fp.exists():
+            im = img_obj.convert("RGBA")
+            im.thumbnail((1200, 1200))
+            im.save(out_fp, format="PNG", optimize=True)
+        return f"asset://crello/{fname}"
+    except Exception:
+        return None
+
+
 def _transpile_crello_row(
     row: dict[str, Any],
     label_feats: Optional[dict[str, Any]] = None,
+    assets_dir: Optional[Path] = None,
     default_w: int = 1080,
     default_h: int = 1080,
-) -> tuple[str, int, int, str, dict[str, Any]]:
+) -> tuple[str, int, int, str, dict[str, Any], bool]:
+    """Transpile Crello v4 row mounting real bundled PNG cutouts. Last return value = `is_non_latin`."""
     lf = label_feats or {}
+    texts = row.get("text") or []
+    if _has_excessive_non_latin(texts):
+        return "", 0, 0, "", {}, True
+
     cw = max(64, int(float(row.get("canvas_width") or default_w)))
     ch = max(64, int(float(row.get("canvas_height") or default_h)))
-    max_dim = 1200.0
-    scale = min(1.0, max_dim / max(cw, ch, 1))
+    scale = min(1.0, 1200.0 / max(cw, ch, 1))
     out_w = max(64, int(round(cw * scale)))
     out_h = max(64, int(round(ch * scale)))
+    item_id = str(row.get("id") or "crello")
 
     lefts = row.get("left") or []
     tops = row.get("top") or []
@@ -185,7 +169,6 @@ def _transpile_crello_row(
     angles = row.get("angle") or []
     opacities = row.get("opacity") or []
     types = row.get("type") or []
-    texts = row.get("text") or []
     colors = row.get("color") or []
     text_colors = row.get("text_color") or []
     font_sizes = row.get("font_size") or []
@@ -211,6 +194,7 @@ def _transpile_crello_row(
 
     bg_color = "#ffffff"
     layer_html: list[str] = []
+    mounted_count = 0
 
     for i in range(n_elems):
         x = _coord(lefts[i] if i < len(lefts) else 0, out_w)
@@ -226,7 +210,6 @@ def _transpile_crello_row(
         transform = f"transform:rotate({round(angle, 1)}deg);" if abs(angle) > 0.5 else ""
         op_css = f"opacity:{round(opacity, 2)};" if opacity < 0.99 else ""
 
-        # 1. ColoredBackground
         if elem_type == "ColoredBackground":
             c = _pick_first_color(colors[i] if i < len(colors) else None, "")
             if not c and img_obj is not None:
@@ -241,7 +224,6 @@ def _transpile_crello_row(
                 )
             continue
 
-        # 2. TextElement
         if elem_type == "TextElement":
             raw_text = str(texts[i]).strip() if i < len(texts) and texts[i] is not None else ""
             if not raw_text:
@@ -256,11 +238,7 @@ def _transpile_crello_row(
             fs_raw = float(font_sizes[i]) if i < len(font_sizes) and font_sizes[i] is not None else 24.0
             fs = max(10.0, min(220.0, fs_raw * out_h if is_norm else fs_raw * scale))
             line_ids_i = text_lines[i] if i < len(text_lines) else None
-            is_single_line = (
-                "\n" not in raw_text
-                and (not isinstance(line_ids_i, (list, tuple)) or len(set(line_ids_i)) <= 1)
-            )
-            # Fit condensed/wide font metric differences so single-line Crello text doesn't wrap onto 2 lines
+            is_single_line = "\n" not in raw_text and (not isinstance(line_ids_i, (list, tuple)) or len(set(line_ids_i)) <= 1)
             if is_single_line and len(raw_text) >= 4:
                 max_fit_fs = (w * 1.05) / (len(raw_text) * 0.56)
                 if max_fit_fs < fs:
@@ -294,68 +272,21 @@ def _transpile_crello_row(
             )
             continue
 
-        # 3. SvgElement (NEVER emit grey placeholder_photo!)
-        if elem_type == "SvgElement":
-            c_list = colors[i] if i < len(colors) and isinstance(colors[i], (list, tuple)) else []
-            # Prefer visual dominant color from the rendered cutout (row['color'] palette order is arbitrary!)
-            primary = ""
-            if img_obj is not None:
-                try:
-                    rgba = img_obj.convert("RGBA").resize((24, 24))
-                    arr = np.asarray(rgba, dtype=np.uint8)
-                    vis = arr[arr[:, :, 3] > 64][:, :3]
-                    if vis.shape[0] > 0:
-                        med = np.median(vis, axis=0).astype(int)
-                        primary = f"#{med[0]:02x}{med[1]:02x}{med[2]:02x}"
-                except Exception:
-                    pass
-            if not primary:
-                primary = _pick_first_color(c_list, "#94a3b8")
-            shape = _analyze_alpha_shape(img_obj)
-
-            if min(w, h) <= 10.0:
-                # Crisp divider / thin bar
-                layer_html.append(
-                    f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-                    f'background:{primary};{transform}{op_css}z-index:{i + 1};"></div>'
-                )
-            elif shape["kind"] == "frame":
-                bt = max(2.0, min(14.0, round(min(w, h) * 0.025, 1)))
-                layer_html.append(
-                    f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-                    f'border:{bt}px solid {primary};background:transparent;{transform}{op_css}z-index:{i + 1};"></div>'
-                )
-            elif shape["kind"] == "circle":
-                layer_html.append(
-                    f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-                    f'border-radius:9999px;background:{primary};{transform}{op_css}z-index:{i + 1};"></div>'
-                )
-            elif len(c_list) >= 3 and shape["kind"] == "accent":
-                c2 = safe_hex_color(c_list[1], primary)
-                c3 = safe_hex_color(c_list[2], c2)
-                layer_html.append(
-                    f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-                    f'border-radius:9999px;background:linear-gradient(135deg,{primary},{c2},{c3});'
-                    f'opacity:{round(min(opacity, 0.35), 2)};{transform}z-index:{i + 1};"></div>'
-                )
-            else:
-                layer_html.append(
-                    f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-                    f'background:{primary};{transform}{op_css}z-index:{i + 1};"></div>'
-                )
-            continue
-
-        # 4. ImageElement / SvgMaskElement -> styled placeholder slot preserving dominant color & aspect
-        dom_color = extract_dominant_color(img_obj, "#cbd5e1") if img_obj is not None else _pick_first_color(colors[i] if i < len(colors) else None, "#cbd5e1")
-        shape = _analyze_alpha_shape(img_obj)
-        radius = "border-radius:9999px;" if shape["kind"] == "circle" else ""
-        aspect = round(w / max(h, 1.0), 3)
-        layer_html.append(
-            f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
-            f'overflow:hidden;background:{dom_color};{radius}{transform}{op_css}z-index:{i + 1};">'
-            f'<img src="asset://placeholder_photo" data-aspect="{aspect}" data-dominant="{dom_color}" '
-            f'style="width:100%;height:100%;object-fit:cover;opacity:0.35;" /></div>'
-        )
+        # ImageElement / SvgMaskElement / SvgElement: mount REAL bundled PNG layer cutout via Takumi `images`!
+        asset_uri = _save_layer_png(img_obj, assets_dir, item_id, i)
+        if asset_uri:
+            mounted_count += 1
+            fit = "cover" if elem_type in {"ImageElement", "SvgMaskElement"} else "contain"
+            layer_html.append(
+                f'  <img src="{asset_uri}" style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
+                f'object-fit:{fit};{transform}{op_css}z-index:{i + 1};" />'
+            )
+        elif elem_type == "SvgElement":
+            c = _pick_first_color(colors[i] if i < len(colors) else None, "#94a3b8")
+            layer_html.append(
+                f'  <div style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
+                f'background:{c};{transform}{op_css}z-index:{i + 1};"></div>'
+            )
 
     html = (
         f'<div tw="relative overflow-hidden" '
@@ -382,15 +313,19 @@ def _transpile_crello_row(
         "title": title,
         "canvas_width": cw,
         "canvas_height": ch,
-        "normalized_coords": is_norm,
+        "mounted_assets": mounted_count,
         "element_count": n_elems,
     }
-    return html, out_w, out_h, prompt, meta
+    return html, out_w, out_h, prompt, meta, False
 
 
 class CrelloAdapter(BaseSourceAdapter):
     source_name = "crello"
     required_any_keys = [("canvas_width", "elements"), ("id", "format", "category")]
+
+    def __init__(self, cfg: dict[str, Any], seed: int = 42, token: Optional[str] = None, assets_dir: Optional[Path] = None):
+        super().__init__(cfg, seed=seed, token=token)
+        self.assets_dir = Path(assets_dir) if assets_dir else None
 
     def iter_records(
         self,
@@ -407,7 +342,13 @@ class CrelloAdapter(BaseSourceAdapter):
             item_id = str(row.get("id") or f"{chosen_split}_{row_idx}")
             sample_id = self.make_id(item_id)
             try:
-                html, w, h, prompt, meta = _transpile_crello_row(row, label_feats=label_feats)
+                html, w, h, prompt, meta, is_non_latin = _transpile_crello_row(
+                    row, label_feats=label_feats, assets_dir=self.assets_dir
+                )
+                if is_non_latin:
+                    if audit:
+                        audit.log(sample_id, self.source_name, Bucket.QUARANTINED_HYGIENE, ReasonCode.NON_ENGLISH, "ingest", {"reason": "non_latin_script"})
+                    continue
                 rec = CanonicalRecord(
                     sample_id=sample_id,
                     source_name=self.source_name,

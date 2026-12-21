@@ -123,15 +123,28 @@ def _normalize_inline_svg(svg: str, w: float, h: float) -> str:
     return s
 
 
+_SVG_PRIM_RE = re.compile(r"<(?:path|circle|rect|ellipse|polygon|polyline|line)\b", re.IGNORECASE)
+
+
+def _is_safe_compact_svg(svg: str, max_prims: int = 500, max_bytes: int = 12000) -> bool:
+    """Reject base64-wrapped raster SVGs and giant path dumps BEFORE inlining into HTML."""
+    if not svg or len(svg) > max_bytes:
+        return False
+    lower = svg.lower()
+    if "<image" in lower or "data:image/" in lower:
+        return False
+    return len(_SVG_PRIM_RE.findall(svg)) <= max_prims
+
+
 def _lookup_svg(svg_map: dict[str, str], image_ref: Optional[str], node_id: str) -> Optional[str]:
     if image_ref:
         for key in (image_ref, image_ref.split("/")[-1], image_ref.split("/")[-1].rsplit(".", 1)[0]):
-            if key in svg_map:
+            if key in svg_map and _is_safe_compact_svg(svg_map[key]):
                 return svg_map[key]
     if node_id:
         norm = node_id.replace(":", "_").replace(";", "-")
         for key in (node_id, norm, f"{norm}.svg", f"assets/svg_assets/{norm}.svg"):
-            if key in svg_map:
+            if key in svg_map and _is_safe_compact_svg(svg_map[key]):
                 return svg_map[key]
     return None
 
@@ -300,23 +313,20 @@ def _node_to_html(
         )
         return f'<div tw="{" ".join(classes)}" style="{"".join(styles)}">{escape_html(chars)}</div>'
 
-    # Embedded SVG asset match (via fills[k].imageRef OR node.id!)
+    # Embedded SVG asset match (via fills[k].imageRef OR node.id!) — strictly compact non-raster SVGs only!
     matched_svg = _lookup_svg(svg_map, fill_info["image_ref"], nid)
     if matched_svg:
-        # Remove any solid fill inherited behind transparent vector icon
         clean_styles = [s for s in styles if not s.startswith("background:")]
         return (
             f'<div tw="{" ".join(classes)}" style="{"".join(clean_styles)}">'
             f'{_normalize_inline_svg(matched_svg, rw, rh)}</div>'
         )
 
-    # Raster image slot (only when NOT matched to an embedded SVG!)
+    # Raster image or stripped oversized SVG slot (no base64 blobs leaked!)
     if fill_info["is_image"]:
-        aspect = round(rw / max(rh, 1.0), 3)
         return (
-            f'<div tw="{" ".join(classes)} overflow-hidden" style="{"".join(styles)}overflow:hidden;background:#cbd5e1;">'
-            f'<img src="asset://placeholder_photo" data-aspect="{aspect}" '
-            f'style="width:100%;height:100%;object-fit:cover;opacity:0.45;" /></div>'
+            f'<div tw="{" ".join(classes)} overflow-hidden" style="{"".join(styles)}overflow:hidden;'
+            f'background:linear-gradient(135deg,#cbd5e1,#94a3b8);"></div>'
         )
 
     children_html: list[str] = []
@@ -325,6 +335,11 @@ def _node_to_html(
             c_html = _node_to_html(ch, bx, by, is_flex, svg_map, scale, depth + 1, node_count)
             if c_html:
                 children_html.append(c_html)
+
+    # Flatten redundant invisible single-child wrapper containers to cut token bloat!
+    has_visual = bool(fill_info["bg_css"] or strokes or cr or (isinstance(op, (int, float)) and float(op) < 0.99))
+    if depth > 0 and not has_visual and not is_flex and len(children_html) == 1:
+        return children_html[0]
 
     tw_attr = f' tw="{" ".join(classes)}"' if classes else ""
     style_attr = f' style="{"".join(styles)}"' if styles else ""
