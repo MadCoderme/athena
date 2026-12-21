@@ -1,0 +1,286 @@
+[
+  {
+    "source_name": "crello",
+    "hf_id": "cyberagent/crello",
+    "status": "ok",
+    "gated": false,
+    "license": "cdla-permissive-2.0",
+    "splits": [
+      "default:train",
+      "default:validation",
+      "default:test"
+    ],
+    "columns": [
+      "id:Value",
+      "length:Value",
+      "group:ClassLabel",
+      "format:ClassLabel",
+      "canvas_width:Value",
+      "canvas_height:Value",
+      "category:ClassLabel",
+      "title:Value",
+      "suitability:List",
+      "keywords:List",
+      "industries:List",
+      "preview:Image",
+      "type:List",
+      "left:List",
+      "top:List",
+      "width:List",
+      "height:List",
+      "angle:List",
+      "opacity:List",
+      "color:List",
+      "image:List",
+      "text:List",
+      "font:List",
+      "font_size:List",
+      "font_bold:List",
+      "font_italic:List",
+      "text_line:List",
+      "text_color:List",
+      "text_align:List",
+      "capitalize:List",
+      "line_height:List",
+      "letter_spacing:List",
+      "cluster_index:Value"
+    ],
+    "nested_keys": {
+      "preview": [
+        "height",
+        "src",
+        "width"
+      ]
+    },
+    "error": ""
+  },
+  {
+    "source_name": "figma2code",
+    "hf_id": "xcodemind/Figma2Code",
+    "status": "api_partial",
+    "gated": false,
+    "license": "mit",
+    "splits": [
+      "default:test",
+      "default:rest"
+    ],
+    "columns": [],
+    "nested_keys": {},
+    "error": "HTTP Error 501: Not Implemented"
+  },
+  {
+    "source_name": "vectorgym",
+    "hf_id": "ServiceNow/VectorGym",
+    "status": "gated",
+    "gated": true,
+    "license": "apache-2.0",
+    "splits": [],
+    "columns": [],
+    "nested_keys": {},
+    "error": ""
+  },
+  {
+    "source_name": "sagoge",
+    "hf_id": "InternSVG/SAgoge",
+    "status": "ok",
+    "gated": false,
+    "license": "apache-2.0",
+    "splits": [
+      "default:train"
+    ],
+    "columns": [
+      "instruction:Value",
+      "input:Value",
+      "output:Value",
+      "images:List"
+    ],
+    "nested_keys": {},
+    "error": ""
+  },
+  {
+    "source_name": "svgrepo",
+    "hf_id": "nyuuzyou/svgrepo",
+    "status": "ok",
+    "gated": false,
+    "license": "other",
+    "splits": [
+      "default:apache",
+      "default:bsd",
+      "default:cc0",
+      "default:cc_attribution",
+      "default:cc_nc_attribution",
+      "default:gpl",
+      "default:logo",
+      "default:mit",
+      "default:mlp",
+      "default:mpl",
+      "default:ofl",
+      "default:pd"
+    ],
+    "columns": [
+      "id:Value",
+      "title:Value",
+      "data_pack:Value",
+      "tags:List",
+      "license:Value",
+      "license_owner:Value",
+      "download_url:Value",
+      "svg_content:Value"
+    ],
+    "nested_keys": {},
+    "error": ""
+  },
+  {
+    "source_name": "datikz",
+    "hf_id": "nllg/DaTikZ-V4",
+    "status": "ok",
+    "gated": false,
+    "license": "apache-2.0",
+    "splits": [
+      "default:train"
+    ],
+    "columns": [
+      "file_id:Value",
+      "caption:Value",
+      "vlm_description:Value",
+      "tikz_code:Value",
+      "source:Value",
+      "png_image:Image"
+    ],
+    "nested_keys": {
+      "png_image": [
+        "height",
+        "src",
+        "width"
+      ]
+    },
+    "error": ""
+  },
+  {
+    "source_name": "webcode2m",
+    "hf_id": "xcodemind/webcode2m_purified",
+    "status": "ok",
+    "gated": false,
+    "license": "cc-by-4.0",
+    "splits": [
+      "default:train"
+    ],
+    "columns": [
+      "image:Image",
+      "bbox:Value",
+      "text:Value",
+      "score:Value",
+      "scale:Sequence",
+      "lang:Value",
+      "tokens:Sequence",
+      "hash:Value"
+    ],
+    "nested_keys": {
+      "image": [
+        "height",
+        "src",
+        "width"
+      ],
+      "bbox": [
+        "bbox",
+        "children",
+        "content",
+        "style",
+        "type"
+      ]
+    },
+    "error": ""
+  },
+  {
+    "source_name": "webdev_pref",
+    "hf_id": "lmarena-ai/webdev-arena-preference-10k",
+    "status": "ok",
+    "gated": false,
+    "license": "other",
+    "splits": [
+      "default:test"
+    ],
+    "columns": [
+      "model_a:Value",
+      "model_b:Value",
+      "conversation_a:List",
+      "conversation_b:List",
+      "winner:Value",
+      "tstamp:Value",
+      "anony:Value",
+      "question_id:Value"
+    ],
+    "nested_keys": {},
+    "error": ""
+  },
+  {
+    "source_name": "wikipedia_svg",
+    "hf_id": "fereab/wikipedia-svg",
+    "status": "ok",
+    "gated": false,
+    "license": "cc-by-nc-4.0",
+    "splits": [
+      "default:train"
+    ],
+    "columns": [
+      "url:Value",
+      "description:Value",
+      "source:Value",
+      "author:Value",
+      "date:Value",
+      "copyright:Value",
+      "error:Value",
+      "__index_level_0__:Value"
+    ],
+    "nested_keys": {},
+    "error": ""
+  },
+  {
+    "source_name": "code_replay",
+    "hf_id": "tokyotech-llm/swallow-code-v2",
+    "status": "ok",
+    "gated": false,
+    "license": "apache-2.0",
+    "splits": [
+      "stage1-auto-format:train",
+      "stage2-length-filter:high",
+      "stage3-llm-score:medium",
+      "stage4-llm-rewrite:train",
+      "stage5-auto-format:train",
+      "swallowcode-v2:train"
+    ],
+    "columns": [
+      "blob_id:Value",
+      "directory_id:Value",
+      "path:Value",
+      "content_id:Value",
+      "detected_licenses:List",
+      "license_type:Value",
+      "repo_name:Value",
+      "snapshot_id:Value",
+      "revision_id:Value",
+      "branch_name:Value",
+      "visit_date:Value",
+      "revision_date:Value",
+      "committer_date:Value",
+      "github_id:Value",
+      "star_events_count:Value",
+      "fork_events_count:Value",
+      "gha_license_id:Value",
+      "gha_event_created_at:Value",
+      "gha_created_at:Value",
+      "gha_language:Value",
+      "src_encoding:Value",
+      "language:Value",
+      "is_vendor:Value",
+      "is_generated:Value",
+      "length_bytes:Value",
+      "extension:Value",
+      "lint_report:List",
+      "old_text:Value",
+      "text:Value"
+    ],
+    "nested_keys": {},
+    "error": ""
+  }
+]

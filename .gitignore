@@ -1,0 +1,17 @@
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+node_modules/
+work/
+runs/
+*.tmp
+*.parquet
+*.tar.zst
+*.npz
+*.joblib
+reviews/*.html
+.env
+*.log
+work_dryrun

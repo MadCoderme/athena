@@ -1,0 +1,18 @@
+{
+  "name": "athena-lite-render-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent deterministic Takumi rendering, SVG canonicalization, and Paint-Tree extraction worker",
+  "scripts": {
+    "selftest": "node worker.mjs --selftest"
+  },
+  "dependencies": {
+    "@takumi-rs/core": "latest",
+    "@takumi-rs/helpers": "latest",
+    "sharp": "^0.33.5",
+    "svgo": "^3.3.2",
+    "takumi-js": "latest",
+    "takumi-paint": "latest"
+  }
+}

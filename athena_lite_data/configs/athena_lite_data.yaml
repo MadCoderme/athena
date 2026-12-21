@@ -1,0 +1,178 @@
+# Odyssey AI — Athena Lite Data Preparation Pipeline Configuration
+dataset_version: "v1.0"
+seed: 42
+
+# Hugging Face Hub Checkpointing (credentials read from env vars, never hardcoded)
+hf_dataset_repo_env: "HF_DATASET_REPO"
+hf_token_env: "HF_TOKEN"
+checkpoint_shard_size: 2500
+checkpoint_interval_seconds: 1200  # 20 minutes
+
+# Tokenizer & Vision Tower (for token budget + offline 8x8 <vis_plan> targets)
+tokenizer_id: "Qwen/Qwen3-VL-2B-Instruct"
+vision_model_id: "Qwen/Qwen3-VL-2B-Instruct"
+vision_fallback_model_id: "google/siglip2-base-patch16-512"
+vis_target_size: 512
+vis_grid_size: 8
+vis_pca_dims: 128
+
+# Render Worker Settings
+worker_recycle_every: 2000
+worker_timeout_ms: 5000
+worker_pool_size: 2
+compile_odyssey_gfx_default: false
+odyssey_gfx_min_ssim: 0.96
+
+# Human Review Gates
+smoke_samples_per_source: 20
+gate_b_samples_per_reason: 100
+gate_c_samples_per_page: 100
+gate_c_min_per_domain: 200
+gate_d_samples: 100
+eval_blind_count: 60
+
+# Source Datasets & Contracts
+# NOTE: No scalar aesthetic predictors or HuggingFaceM4/WebSight bulk synthetic dumps!
+sources:
+  crello:
+    enabled: true
+    priority: "P0"
+    hf_id: "cyberagent/crello"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "CDLA-Permissive-2.0"
+    domain: "poster_social"
+    target_count: 12000
+    split: "train"
+
+  figma2code:
+    enabled: true
+    priority: "P0"
+    hf_id: "xcodemind/Figma2Code"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "Community Figma designs (verify per-file licensing for commercial release)"
+    domain: "ui_web"
+    target_count: 3000
+    exclude_splits: ["test"]
+
+  vectorgym:
+    enabled: true
+    priority: "P0"
+    hf_id: "ServiceNow/VectorGym"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "apache-2.0"
+    domain: "vector_cartoon"
+    target_count: 8000
+    exclude_splits: ["test"]
+
+  sagoge:
+    enabled: true
+    priority: "P1"
+    hf_id: "InternSVG/SAgoge"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "apache-2.0 repo (mixed underlying sources; tag per-source)"
+    domain: "vector_illustration"
+    target_count: 10000
+    max_chemistry_ratio: 0.05
+    exclude_datasets: ["InternSVG/SArena"]
+
+  svgrepo:
+    enabled: true
+    priority: "P1"
+    hf_id: "nyuuzyou/svgrepo"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "Mixed open icon/vector licenses (MIT/Apache/CC0/CC-BY)"
+    domain: "vector_icon"
+    target_count: 6000
+    max_primitives: 350
+
+  datikz:
+    enabled: true
+    priority: "P1"
+    hf_id: "nllg/DaTikZ-V4"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "ArXiv/GitHub/TeX.SE (STRICTLY source != 'synthetic')"
+    domain: "math_diagram"
+    target_count: 5000
+    drop_sources: ["synthetic"]
+    latex_timeout_seconds: 10
+
+  webcode2m:
+    enabled: false  # Disabled by default: legacy scraped table/float HTML with poor visual quality
+    priority: "P2"
+    hf_id: "xcodemind/webcode2m_purified"
+    origin_type: "human_authored"
+    license_tier: "permissive"
+    license_note: "Real scraped webpages (non-aesthetic technical filters only)"
+    domain: "ui_web"
+    target_count: 6000
+    lang: "en"
+    max_css_tokens: 1500
+    max_html_tokens: 2000
+
+  webdev_pref:
+    enabled: true
+    priority: "P2"
+    hf_id: "lmarena-ai/webdev-arena-preference-10k"
+    origin_type: "human_preferred"
+    license_tier: "permissive"
+    license_note: "Real user prompts with human voter winners"
+    domain: "ui_web"
+    target_count: 2000
+
+  wikipedia_svg:
+    enabled: false  # Off by default unless --include-nc is passed
+    priority: "P3"
+    hf_id: "fereab/wikipedia-svg"
+    origin_type: "human_authored"
+    license_tier: "research_nc"
+    license_note: "cc-by-nc-4.0 (research only!)"
+    domain: "vector_emblem"
+    target_count: 2000
+
+  code_replay:
+    enabled: false  # Optional 5-10% clean code replay for Mini-CPT
+    priority: "REPLAY"
+    hf_id: "tokyotech-llm/swallow-code-v2"
+    origin_type: "synthetic_replay"
+    license_tier: "permissive"
+    license_note: "General code replay only — never counted as design taste"
+    domain: "code_replay"
+    target_count: 2500
+
+# Negative Hygiene Filter (Style-Preserving! ZERO scalar aesthetic scores!)
+hygiene:
+  H1_max_uncovered_char_ratio: 0.10
+  H2_min_pixel_stddev: 2.0
+  H2_max_single_color_fraction: 0.98
+  H4_clip_tolerance_px: 4.0
+  H4_bg_display_min_font_px: 96.0
+  H4_bg_display_max_opacity: 0.25
+  H5_body_max_font_px: 48.0
+  H5_max_text_iou: 0.12
+  H6_body_max_font_px: 24.0
+  H6_min_wcag_contrast: 3.0
+  H6_min_visible_opacity: 0.30
+  H7_max_svg_primitives: 400
+  H7_max_diagram_primitives: 600
+  H7_autotrace_median_bbox_px: 6.0
+  H8_min_tokens: 25
+  H8_max_tokens: 3072
+  H8_long_ctx_max_tokens: 4096
+
+# Deduplication & Eval Lock
+dedup:
+  minhash_num_perm: 128
+  minhash_threshold: 0.85
+  phash_max_hamming: 4
+  siglip_max_cosine: 0.95
+
+# Synthetic 2-Turn Critique Pairs (strictly from human-approved Gold SFT seeds)
+critique:
+  target_count: 1500
+  bugs_per_seed: 2

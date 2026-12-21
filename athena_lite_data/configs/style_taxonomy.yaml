@@ -1,0 +1,64 @@
+# Open Multi-Style Taxonomy — NO scalar ranking, NO aesthetic scoring!
+# Every style is equally valid; keyboard shortcuts 1..9 cover the 9 primary review tags.
+
+styles:
+  - id: swiss_minimalist
+    label: "Swiss Minimalist"
+    shortcut: "1"
+    description: "Strict grids, generous whitespace, crisp sans-serif hierarchy, disciplined restraint."
+  - id: neo_brutalist
+    label: "Neo-Brutalist"
+    shortcut: "2"
+    description: "Thick black borders, hard drop shadows, raw bold contrast, playful chunky geometry."
+  - id: editorial
+    label: "Editorial"
+    shortcut: "3"
+    description: "Magazine/publication feel, expressive serif pairings, balanced columns and pull quotes."
+  - id: retro_risograph
+    label: "Retro / Risograph"
+    shortcut: "4"
+    description: "Spot-color duotones, halftone/vintage warmth, nostalgic poster framing."
+  - id: bauhaus
+    label: "Bauhaus"
+    shortcut: "5"
+    description: "Primary geometric primitives, balanced asymmetry, modernist graphic rigor."
+  - id: dark_luxury
+    label: "Dark Luxury"
+    shortcut: "6"
+    description: "Deep matte dark surfaces, refined metallic/ivory accents, airy tracking."
+  - id: kawaii_flat_cartoon
+    label: "Kawaii / Flat Cartoon"
+    shortcut: "7"
+    description: "Charming rounded vector characters, expressive flat shapes, cheerful palettes."
+  - id: corporate_clean
+    label: "Corporate Clean"
+    shortcut: "8"
+    description: "Structured business slides, landing pages, trustworthy cards and clear CTAs."
+  - id: technical_scientific
+    label: "Technical / Scientific"
+    shortcut: "9"
+    description: "Math figures, geometry proofs, schematics, architecture diagrams, charts."
+  - id: maximalist_collage
+    label: "Maximalist Collage"
+    shortcut: null
+    description: "Dense layered compositions, overlapping cutouts, energetic mixed typography."
+  - id: acid_y2k
+    label: "Acid / Y2K"
+    shortcut: null
+    description: "High-energy chrome/neon accents, experimental display type, futuristic shapes."
+  - id: geometric_vector
+    label: "Geometric Vector"
+    shortcut: null
+    description: "Clean emblems, icons, logos, heraldic marks, crisp symmetrical shapes."
+  - id: hand_drawn_organic
+    label: "Hand-Drawn / Organic"
+    shortcut: null
+    description: "Fluid splines, sketch-inspired silhouettes, warm natural curves."
+  - id: bold_typography
+    label: "Bold Typography"
+    shortcut: null
+    description: "Oversized display lettering, kinetic typographic posters, type-as-image."
+  - id: saas_dashboard
+    label: "SaaS / Dashboard"
+    shortcut: null
+    description: "Data panels, metrics cards, sidebars, clean interactive-looking UI chrome."
