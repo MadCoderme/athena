@@ -236,11 +236,22 @@ _JS_COLLECT_TEXT_RUNS = """
   const loadedFonts = Array.from(document.fonts)
     .filter(f => f.status === 'loaded')
     .map(f => f.family.replace(/['"]/g, ''));
+  const bodyInnerTextLen = (document.body && document.body.innerText ? document.body.innerText.trim().length : 0);
+  const allEls = Array.from(root.querySelectorAll('*'));
+  let visibleAreaEls = 0;
+  for (const el of allEls) {
+    const t = (el.tagName || '').toLowerCase();
+    if (t === 'style' || t === 'script' || t === 'meta' || t === 'link' || t === 'title') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height > 100) visibleAreaEls += 1;
+  }
   return {
     root_w: rootRect.width,
     root_h: rootRect.height,
     text_runs: runs,
     loaded_fonts: Array.from(new Set(loadedFonts)),
+    body_inner_text_len: bodyInnerTextLen,
+    visible_area_els: visibleAreaEls,
   };
 }
 """
@@ -355,6 +366,7 @@ class ChromiumRenderer:
         height: int,
         out_png_path: Path,
         out_overlay_path: Optional[Path] = None,
+        finish_reason: str = "",
     ) -> RenderVerifyResult:
         self.start()
         out_png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -362,6 +374,14 @@ class ChromiumRenderer:
         console_errors: list[str] = []
         issues: list[dict[str, Any]] = []
         defect_boxes: list[dict[str, Any]] = []
+
+        # Hard H1_INCOMPLETE static checks BEFORE accepting any render as OK
+        low_html = (html or "").lower()
+        missing_tags = [tag for tag in ("</style>", "<body", "</body>", "</html>") if tag not in low_html]
+        if finish_reason == "length":
+            issues.append({"code": "H1_INCOMPLETE", "message": "Output hit max_tokens (finish_reason=length)."})
+        if missing_tags:
+            issues.append({"code": "H1_INCOMPLETE", "message": f"HTML missing required closing/body tag(s): {', '.join(missing_tags)}."})
 
         context = self._browser.new_context(
             viewport={"width": int(width), "height": int(height)},
@@ -418,6 +438,24 @@ class ChromiumRenderer:
 
         if console_errors:
             issues.append({"code": "H1_PARSE", "message": f"Console/page errors: {'; '.join(console_errors[:3])}"})
+
+        # Hard H1_INCOMPLETE DOM checks (catches empty solid-color background rectangles!)
+        body_text_len = int(dom_data.get("body_inner_text_len") or 0)
+        vis_els = int(dom_data.get("visible_area_els") or 0)
+        if body_text_len < 10:
+            issues.append(
+                {
+                    "code": "H1_INCOMPLETE",
+                    "message": f"Visible body text too short ({body_text_len} < 10 chars).",
+                }
+            )
+        if vis_els < 4:
+            issues.append(
+                {
+                    "code": "H1_INCOMPLETE",
+                    "message": f"Too few visible elements inside .artboard ({vis_els} < 4 with area > 100px^2).",
+                }
+            )
 
         img_arr = np.asarray(Image.open(out_png_path).convert("RGB"))
         rgb_f = img_arr.astype(np.float32)

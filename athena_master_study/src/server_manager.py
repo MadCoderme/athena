@@ -308,6 +308,8 @@ def chat_completion(
     }
     if "top_k" in sampling:
         payload["top_k"] = int(sampling["top_k"])
+    if "repeat_penalty" in sampling:
+        payload["repeat_penalty"] = float(sampling["repeat_penalty"])
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
 
@@ -483,10 +485,14 @@ class LlamaServerManager:
             "--parallel", str(int(self.server_cfg.get("parallel", 1))),
             "--cache-type-k", str(self.server_cfg.get("cache_type_k", "f16")),
             "--cache-type-v", str(self.server_cfg.get("cache_type_v", "f16")),
-            "--reasoning-budget", str(int(self.server_cfg.get("reasoning_budget", 512))),
             "--image-min-tokens", str(int(self.server_cfg.get("image_min_tokens", 280))),
             "--image-max-tokens", str(int(self.server_cfg.get("image_max_tokens", 512))),
         ]
+        reasoning_mode = str(self.server_cfg.get("reasoning_mode") or "").strip().lower()
+        if reasoning_mode in {"off", "none", "0"}:
+            cmd.extend(["--reasoning", "off"])
+        else:
+            cmd.extend(["--reasoning-budget", str(int(self.server_cfg.get("reasoning_budget", 512)))])
         log(f"[llama-server] Launching {self.model_key}: {' '.join(cmd)}")
         self._proc = subprocess.Popen(
             cmd,

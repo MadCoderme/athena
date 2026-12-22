@@ -18,9 +18,11 @@ SAMPLE_HTML = """<!DOCTYPE html>
 :root { --bg:#1d3557; --ink:#f1faee; --accent:#e63946; }
 html,body{margin:0;background:var(--bg);}
 .artboard{width:640px;height:360px;padding:40px;box-sizing:border-box;color:var(--ink);font-family:'Inter',sans-serif;}
+.eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;margin:0 0 8px;color:#93c5fd;}
 h1{font-size:40px;margin:0 0 16px;}
-p{font-size:16px;color:#dbeafe;margin:0;}
-</style></head><body><main class="artboard"><h1>Kindness Flows</h1><p>Original copy from Hope Coll.</p></main></body></html>"""
+p{font-size:16px;color:#dbeafe;margin:0 0 18px;}
+.cta{display:inline-block;padding:10px 18px;border-radius:999px;background:var(--accent);color:#fff;font-size:14px;font-weight:600;}
+</style></head><body><main class="artboard"><div class="eyebrow">Issue 04</div><h1>Kindness Flows</h1><p>Original copy from Hope Coll.</p><span class="cta">Explore</span></main></body></html>"""
 
 
 def test_strip_gemma_channel_thought_tags() -> None:
@@ -141,3 +143,22 @@ def test_run_single_design_saves_raw_json_pngs_and_parse_fail_status(tmp_path: P
     assert rec_bad["v1_png"] == ""
     assert rec_bad["v2_png"] == ""
     assert (workdir / "raw_responses" / "gemma4_26b" / "dribbble_bad_2_t1.json").exists()
+
+
+def test_h1_incomplete_catches_truncated_css_and_empty_body(tmp_path: Path) -> None:
+    truncated_css_html = (
+        "<!DOCTYPE html><html><head><style>"
+        "html,body{margin:0;background:#0077b6;} .hero-footer-info{z-index:4;"
+    )
+    with ChromiumRenderer() as renderer:
+        res = renderer.render_and_verify(
+            truncated_css_html, 400, 240, tmp_path / "trunc.png", finish_reason="length"
+        )
+    codes = {i["code"] for i in res.issues}
+    assert "H1_INCOMPLETE" in codes
+    msgs = " ".join(i["message"] for i in res.issues)
+    assert "finish_reason=length" in msgs
+    assert "</body>" in msgs
+    assert "</html>" in msgs
+    assert "RENDER_FAIL" in codes or "Visible body text too short" in msgs
+

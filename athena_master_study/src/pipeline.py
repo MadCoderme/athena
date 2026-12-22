@@ -340,21 +340,44 @@ def _save_raw_response(
     return raw_path
 
 
+def _html_section_stats(html: str) -> tuple[int, int, bool]:
+    """Return `(style_chars, body_chars, has_close_html)` for live turn diagnostics."""
+    if not html:
+        return 0, 0, False
+    import re as _re  # noqa: PLC0415
+
+    m_style = _re.search(r"<style[^>]*>([\s\S]*?)</style>", html, flags=_re.IGNORECASE)
+    if m_style:
+        style_chars = len(m_style.group(1))
+    else:
+        m_open = _re.search(r"<style[^>]*>([\s\S]*)$", html, flags=_re.IGNORECASE)
+        style_chars = len(m_open.group(1)) if m_open else 0
+
+    m_body = _re.search(r"<body[^>]*>([\s\S]*?)(?:</body>|$)", html, flags=_re.IGNORECASE)
+    body_chars = len(m_body.group(1)) if m_body else 0
+    has_close_html = "</html>" in html.lower()
+    return style_chars, body_chars, has_close_html
+
+
 def _log_turn(
     turn: int,
     res: ChatResult,
-    html_chars: int,
+    html: str,
     render_ok: bool,
     png_path: Optional[Path] = None,
 ) -> None:
+    style_chars, body_chars, has_close_html = _html_section_stats(html)
+    png_bytes = png_path.stat().st_size if (png_path is not None and png_path.exists()) else 0
     log(
         f"[turn {turn}] finish_reason={res.finish_reason or 'unknown'} "
         f"prompt_tok={res.prompt_tokens} completion_tok={res.completion_tokens} "
-        f"reasoning_tok={res.reasoning_tokens} html_chars={html_chars} "
+        f"reasoning_tok={res.reasoning_tokens} style_chars={style_chars} "
+        f"body_chars={body_chars} has_close_html={has_close_html} "
+        f"html_chars={len(html)} png_bytes={png_bytes} "
         f"render_ok={render_ok} elapsed={res.elapsed_s:.2f}s"
     )
     if render_ok and png_path is not None and png_path.exists():
-        log(f"[turn {turn}] saved PNG: {png_path.resolve()} ({png_path.stat().st_size} bytes)")
+        log(f"[turn {turn}] saved PNG: {png_path.resolve()} ({png_bytes} bytes)")
 
 
 def _append_result_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -408,7 +431,9 @@ def run_single_design(
     v1_ov = renders_dir / "v1_overlay.png"
     t1_render_ok = False
     if parsed1.html:
-        ver1 = renderer.render_and_verify(parsed1.html, item.target_w, item.target_h, v1_png, v1_ov)
+        ver1 = renderer.render_and_verify(
+            parsed1.html, item.target_w, item.target_h, v1_png, v1_ov, finish_reason=res1.finish_reason
+        )
         hyg1 = ver1.to_dict()
         hyg1["issues"] = parsed1.static_issues + ver1.issues
         t1_render_ok = bool(ver1.ok and v1_png.exists() and v1_png.stat().st_size > 1024)
@@ -419,7 +444,7 @@ def run_single_design(
             "token_count": 0,
             "issues": parsed1.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML from Turn 1."}],
         }
-    _log_turn(1, res1, len(parsed1.html), t1_render_ok, v1_png)
+    _log_turn(1, res1, parsed1.html, t1_render_ok, v1_png)
 
     # --- Turn 2 (Always run for Master Studies when max_turns >= 2) ---
     critique_v1 = ""
@@ -463,7 +488,9 @@ def run_single_design(
         design_plan_v2 = parsed2.design_plan
         html_v2 = parsed2.html
         if html_v2:
-            ver2 = renderer.render_and_verify(html_v2, item.target_w, item.target_h, v2_png, v2_ov)
+            ver2 = renderer.render_and_verify(
+                html_v2, item.target_w, item.target_h, v2_png, v2_ov, finish_reason=res2.finish_reason
+            )
             hyg2 = ver2.to_dict()
             hyg2["issues"] = parsed2.static_issues + ver2.issues
             t2_render_ok = bool(ver2.ok and v2_png.exists() and v2_png.stat().st_size > 1024)
@@ -474,7 +501,7 @@ def run_single_design(
                 "token_count": 0,
                 "issues": parsed2.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML from Turn 2."}],
             }
-        _log_turn(2, res2, len(html_v2), t2_render_ok, v2_png)
+        _log_turn(2, res2, html_v2, t2_render_ok, v2_png)
 
         # Optional Turn 3 ONLY if hard H1/H4/H5/H6 defect remains
         hard_codes = {"H1_PARSE", "H4_TEXT_CLIP", "H5_TEXT_COLLIDE", "H6_CONTRAST"}
@@ -504,7 +531,9 @@ def run_single_design(
             parsed3 = parse_master_study_response(res3.content, reasoning_content=res3.reasoning_content, require_plan=False)
             t3_render_ok = False
             if parsed3.html:
-                ver3 = renderer.render_and_verify(parsed3.html, item.target_w, item.target_h, v2_png, v2_ov)
+                ver3 = renderer.render_and_verify(
+                    parsed3.html, item.target_w, item.target_h, v2_png, v2_ov, finish_reason=res3.finish_reason
+                )
                 h3 = ver3.to_dict()
                 h3["issues"] = parsed3.static_issues + ver3.issues
                 t3_render_ok = bool(ver3.ok and v2_png.exists() and v2_png.stat().st_size > 1024)
@@ -514,20 +543,25 @@ def run_single_design(
                     design_plan_v2 = parsed3.design_plan or design_plan_v2
                     hyg2 = h3
                     t2_render_ok = t3_render_ok
-            _log_turn(3, res3, len(parsed3.html), t3_render_ok, v2_png)
+            _log_turn(3, res3, parsed3.html, t3_render_ok, v2_png)
 
-    # Explicit record status — NEVER silently mask empty/failed cards as OK
+    # Explicit record status — NEVER silently mask empty/truncated/failed cards as OK
     final_html = html_v2 if max_turns >= 2 else parsed1.html
     final_render_ok = t2_render_ok if max_turns >= 2 else t1_render_ok
     final_hyg = hyg2 if max_turns >= 2 else hyg1
+    final_issues = final_hyg.get("issues") or []
+    incomplete_issues = [i for i in final_issues if i.get("code") == "H1_INCOMPLETE"]
     status = "OK"
     error_reason = ""
     if not final_html:
         status = "PARSE_FAIL"
-        error_reason = "; ".join(i.get("message", "") for i in (final_hyg.get("issues") or []))[:260] or "No HTML extracted"
+        error_reason = "; ".join(i.get("message", "") for i in final_issues)[:260] or "No HTML extracted"
     elif not final_render_ok:
         status = "RENDER_FAIL"
-        error_reason = "; ".join(i.get("message", "") for i in (final_hyg.get("issues") or []))[:260] or "Playwright render failed"
+        error_reason = "; ".join(i.get("message", "") for i in final_issues)[:260] or "Playwright render failed"
+    elif incomplete_issues:
+        status = "INCOMPLETE"
+        error_reason = "; ".join(i.get("message", "") for i in incomplete_issues)[:260]
 
     elapsed = round(time.monotonic() - t0, 2)
     record: dict[str, Any] = {

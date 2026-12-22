@@ -111,8 +111,12 @@ def build_turn1_prompt(
         f"**NEVER** draw ugly grey wireframe/mountain placeholder boxes.\n"
         f"- **FORBIDDEN:** NO Tailwind classes, NO `<script>`, NO `http://`/`https://` URLs, NO `@import`, NO `data:image/` base64 blobs, "
         f"NO copied third-party brand names/trademarks.\n"
+        f"- **COMPACT CSS RULE:** Write compact single-line CSS rules (e.g. `.title{{font-size:4rem;line-height:0.9;margin:0}}` — "
+        f"NO blank lines, NO redundant comments, NO unused selectors). Keep the entire `<style>` block concise (`<= 450` tokens) "
+        f"so you reach `<body>` quickly, and always close `</style></head><body>...</body></html>`.\n"
         f"- Keep the full HTML+CSS concise, clean, and readable (`<= 3,500` tokens).\n"
-        f"- Ensure high body text readability (WCAG contrast >= 3.0:1), zero clipped text, and zero overlapping body labels."
+        f"- Ensure high body text readability (WCAG contrast >= 3.0:1), zero clipped text, and zero overlapping body labels.\n"
+        f"- Output **ZERO** prose after the closing ``` fence."
     )
 
 
@@ -149,7 +153,9 @@ def build_turn2_critique_prompt(
         f"typography hierarchy, spacing, color harmony, and decorative craft.\n\n"
         f"Rules remain strict: Pure Semantic HTML + Modern CSS (`:root` tokens) + inline `<svg>`, "
         f"ONLY pinned fonts (`{fonts_str}`), NO Tailwind, NO `<script>`, NO external URLs, NO `data:image/` blobs, "
-        f"NO copied third-party brand names, concise (`<= 3,500` tokens).\n\n"
+        f"NO copied third-party brand names, concise (`<= 3,500` tokens).\n"
+        f"Write compact single-line CSS rules (NO blank lines, NO comments, `<style>` <= 450 tokens), always close "
+        f"`</style></head><body>...</body></html>`, and output **ZERO** prose after the closing ``` fence.\n\n"
         f"Previous Turn 1 HTML:\n```html\n{html_v1[:14000]}\n```"
     )
 
