@@ -108,6 +108,7 @@ def test_run_single_design_saves_raw_json_pngs_and_parse_fail_status(tmp_path: P
             font_families=["Inter"],
             workdir=workdir,
             max_turns=2,
+            turn2_mode="always",
             chat_fn=_mock_ok,
         )
 

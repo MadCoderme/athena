@@ -18,7 +18,8 @@ server:
   reasoning_budget: 0
   image_min_tokens: 280
   image_max_tokens: 512
-  parallel: 1
+  parallel: 4
+  turn2_parallel: 2
   health_timeout_s: 240
   request_timeout_s: 300
   min_free_disk_gb_before_switch: 25
@@ -49,13 +50,13 @@ models:
       top_p: 0.95
       top_k: 64
       repeat_penalty: 1.05
-      max_tokens: 6144
+      max_tokens: 2400
     turn2_sampling:
       temperature: 0.25
       top_p: 0.95
       top_k: 64
       repeat_penalty: 1.05
-      max_tokens: 6144
+      max_tokens: 3200
 
   qwen38_27b:
     display_name: "Qwen 3.8 27B (Dense Coder Alt)"
@@ -108,10 +109,10 @@ models:
       top_p: 0.95
       top_k: 64
       repeat_penalty: 1.05
-      max_tokens: 6144
+      max_tokens: 2400
     turn2_sampling:
       temperature: 0.25
       top_p: 0.95
       top_k: 64
       repeat_penalty: 1.05
-      max_tokens: 6144
+      max_tokens: 3200

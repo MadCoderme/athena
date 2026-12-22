@@ -36,6 +36,19 @@ def main() -> int:
     )
     ap.add_argument("--limit", type=int, default=0, help="Limit number of reference images")
     ap.add_argument("--max-turns", type=int, default=2, choices=[1, 2, 3], help="Max VLM turns per design")
+    ap.add_argument(
+        "--turn2-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "always", "never"],
+        help="Turn-2 execution mode: auto (only on v1 hygiene defects), always, or never",
+    )
+    ap.add_argument(
+        "--parallel",
+        type=int,
+        default=0,
+        help="Override llama-server --parallel slots & Turn-1 worker concurrency (0 = config default)",
+    )
     ap.add_argument("--resume", action="store_true", help="Resume from HF/local cursor.json")
     ap.add_argument("--no-upload", action="store_true", help="Disable HF Hub uploads")
     ap.add_argument(
@@ -80,6 +93,8 @@ def main() -> int:
         workdir=workdir,
         limit=args.limit,
         max_turns=args.max_turns,
+        turn2_mode=args.turn2_mode,
+        parallel_override=(args.parallel if args.parallel > 0 else None),
         resume=args.resume,
         no_upload=args.no_upload,
         pull_from_hf=args.pull_from_hf,

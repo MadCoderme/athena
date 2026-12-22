@@ -417,10 +417,13 @@ class LlamaServerManager:
         model_cfg: dict[str, Any],
         server_cfg: dict[str, Any],
         hf_token: Optional[str] = None,
+        parallel_override: Optional[int] = None,
     ):
         self.model_key = model_key
         self.model_cfg = model_cfg
-        self.server_cfg = server_cfg
+        self.server_cfg = dict(server_cfg)
+        if parallel_override is not None and parallel_override > 0:
+            self.server_cfg["parallel"] = int(parallel_override)
         self.hf_token = hf_token or os.environ.get("HF_TOKEN") or None
         self.host = str(server_cfg.get("host", "127.0.0.1"))
         self.port = int(server_cfg.get("port", 8080))

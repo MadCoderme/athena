@@ -46,6 +46,7 @@ def write_single_model_review_html(
                 "ref_id": r["ref_id"],
                 "model_key": r.get("model_key", model_key),
                 "status": r.get("status", "OK"),
+                "selected_version": r.get("selected_version", "v2"),
                 "error_reason": r.get("error_reason", ""),
                 "size": f"{r['target_size'][0]}x{r['target_size'][1]}",
                 "tok_v1": r.get("token_count_v1", 0),
@@ -138,7 +139,7 @@ function render() {{
       </div>
       <div class="meta">
         <div class="badges">
-          <span class="badge" style="${{stColor}}">${{escapeHtml(it.status)}}</span>
+          <span class="badge" style="${{stColor}}">${{escapeHtml(it.status)}} (${{escapeHtml(it.selected_version)}})</span>
           <span class="badge">${{it.ref_id}}</span>
           <span class="badge">${{it.model_key}}</span>
           <span class="badge">${{it.size}}</span>

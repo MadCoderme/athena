@@ -215,6 +215,44 @@ def parse_master_study_response(
     )
 
 
+def extract_plan_canvas(
+    design_plan: dict[str, Any],
+    fallback_w: int,
+    fallback_h: int,
+    min_dim: int = 480,
+    max_dim: int = 1440,
+) -> tuple[int, int]:
+    """Extract & safely clamp dynamic inner `canvas: [W, H]` from `<design_plan>`.
+
+    Preserves the model's declared inner artwork aspect ratio (clamped to `[min_dim..max_dim]`
+    and rounded to nearest 8px). Falls back cleanly to `(fallback_w, fallback_h)`.
+    """
+    raw = design_plan.get("canvas") if isinstance(design_plan, dict) else None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return int(fallback_w), int(fallback_h)
+    try:
+        w, h = float(raw[0]), float(raw[1])
+    except Exception:
+        return int(fallback_w), int(fallback_h)
+    if w <= 0 or h <= 0:
+        return int(fallback_w), int(fallback_h)
+    # Guard against wildly degenerate aspect ratios (> 5:1 or < 1:5)
+    aspect = w / h
+    if aspect > 5.0 or aspect < 0.2:
+        return int(fallback_w), int(fallback_h)
+    # Scale proportionally if outside [min_dim, max_dim]
+    if max(w, h) > max_dim:
+        s = float(max_dim) / max(w, h)
+        w, h = w * s, h * s
+    if min(w, h) < min_dim:
+        s = float(min_dim) / min(w, h)
+        if max(w * s, h * s) <= max_dim:
+            w, h = w * s, h * s
+    cw = max(360, min(max_dim, int(round(w / 8.0)) * 8))
+    ch = max(360, min(max_dim, int(round(h / 8.0)) * 8))
+    return cw, ch
+
+
 def _norm_bbox_iou(a: list[int], b: list[int]) -> float:
     """IoU for normalized `[ymin, xmin, ymax, xmax]` boxes in `0..1000`."""
     iy1, ix1 = max(a[0], b[0]), max(a[1], b[1])
