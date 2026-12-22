@@ -127,6 +127,10 @@ models:
     replica_mode: "dual_t4"
     parallel_per_gpu: 4
     ctx_size: 16384
+    batch_size: 1024
+    ubatch_size: 512
+    cache_type_k: "q8_0"
+    cache_type_v: "q8_0"
     reasoning_mode: "off"
     quant_preferences:
       - "Q4_K_XL"
@@ -163,6 +167,10 @@ models:
     replica_mode: "dual_t4"
     parallel_per_gpu: 4
     ctx_size: 16384
+    batch_size: 1024
+    ubatch_size: 512
+    cache_type_k: "q8_0"
+    cache_type_v: "q8_0"
     reasoning_mode: "off"
     quant_preferences:
       - "Q4_K_M"
