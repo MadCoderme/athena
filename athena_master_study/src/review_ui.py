@@ -213,8 +213,8 @@ def write_bakeoff_html(
                         "model_key": mk,
                         "img": _img_data_uri(rec.get("v2_png") or rec.get("v1_png") or ""),
                         "sec": round(float(rec.get("gen_time_s", 0.0)), 1),
-                        "tok": rec.get("token_count_v2", 0),
-                        "defects": n2,
+                        "tok": rec.get("token_count_v2") or rec.get("token_count_v1") or 0,
+                        "defects": len(((rec.get("hygiene_v2") if rec.get("v2_png") else rec.get("hygiene_v1")) or {}).get("issues") or []),
                     }
                 )
             else:

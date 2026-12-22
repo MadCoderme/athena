@@ -29,9 +29,10 @@ server:
 
 models:
   gemma4_26b:
-    display_name: "Gemma 4 26B A4B IT (MoE — Fastest)"
+    display_name: "Gemma 4 26B A4B IT (MoE — Split 2xT4)"
     hf_repo: "ggml-org/gemma-4-26B-A4B-it-GGUF"
     fallback_repos: []
+    replica_mode: "split_2t4"
     quant_preferences:
       - "Q4_K_M"
       - "Q4_0"
@@ -44,7 +45,7 @@ models:
       - "mmproj"
     approx_vram_gb: "18-20 GB / 32 GB"
     license: "Apache-2.0"
-    notes: "MoE 25.2B / 3.8B active — blazing fast on 2x T4, strong coding + UI vision."
+    notes: "MoE 25.2B / 3.8B active — split across 2x T4, strong coding + UI vision."
     turn1_sampling:
       temperature: 0.35
       top_p: 0.95
@@ -62,6 +63,7 @@ models:
     display_name: "Qwen 3.8 27B (Dense Coder Alt)"
     hf_repo: "unsloth/Qwen3.8-27B-GGUF"
     fallback_repos: []
+    replica_mode: "split_2t4"
     quant_preferences:
       - "UD-Q4_K_XL"
       - "Q4_K_M"
@@ -91,6 +93,7 @@ models:
     hf_repo: "unsloth/gemma-4-31B-it-GGUF"
     fallback_repos:
       - "ggml-org/gemma-4-31B-it-GGUF"
+    replica_mode: "split_2t4"
     quant_preferences:
       - "UD-Q4_K_XL"
       - "Q4_K_M"
@@ -114,5 +117,75 @@ models:
       temperature: 0.25
       top_p: 0.95
       top_k: 64
+      repeat_penalty: 1.05
+      max_tokens: 3200
+
+  qwen35_9b:
+    display_name: "Qwen 3.5 9B (Dense — Dual T4 Replica)"
+    hf_repo: "unsloth/Qwen3.5-9B-GGUF"
+    fallback_repos: []
+    replica_mode: "dual_t4"
+    parallel_per_gpu: 4
+    ctx_size: 16384
+    reasoning_mode: "off"
+    quant_preferences:
+      - "Q4_K_XL"
+      - "UD-Q4_K_XL"
+      - "Q4_K_M"
+      - "Q4_K_S"
+      - "Q4_0"
+    mmproj_preferences:
+      - "mmproj-F16"
+      - "F16"
+      - "Q8_0"
+      - "mmproj"
+    approx_vram_gb: "~7-9 GB per T4 (2x independent replicas)"
+    license: "Apache-2.0"
+    notes: "Dense 9B — 1 full replica per T4, 8 concurrent slots total (4 on :8080 + 4 on :8081)."
+    turn1_sampling:
+      temperature: 0.35
+      top_p: 0.95
+      top_k: 40
+      repeat_penalty: 1.05
+      max_tokens: 2400
+    turn2_sampling:
+      temperature: 0.25
+      top_p: 0.95
+      top_k: 40
+      repeat_penalty: 1.05
+      max_tokens: 3200
+
+  qwen3vl_8b:
+    display_name: "Qwen 3 VL 8B Instruct (Dense — Dual T4 Replica)"
+    hf_repo: "unsloth/Qwen3-VL-8B-Instruct-GGUF"
+    fallback_repos:
+      - "Qwen/Qwen3-VL-8B-Instruct-GGUF"
+    replica_mode: "dual_t4"
+    parallel_per_gpu: 4
+    ctx_size: 16384
+    reasoning_mode: "off"
+    quant_preferences:
+      - "Q4_K_M"
+      - "UD-Q4_K_XL"
+      - "Q4_K_S"
+      - "Q4_0"
+    mmproj_preferences:
+      - "mmproj-F16"
+      - "F16"
+      - "Q8_0"
+      - "mmproj"
+    approx_vram_gb: "~6-8 GB per T4 (2x independent replicas)"
+    license: "Apache-2.0"
+    notes: "Dense 8B vision-language model — 1 full replica per T4, 8 concurrent slots total."
+    turn1_sampling:
+      temperature: 0.35
+      top_p: 0.95
+      top_k: 40
+      repeat_penalty: 1.05
+      max_tokens: 2400
+    turn2_sampling:
+      temperature: 0.25
+      top_p: 0.95
+      top_k: 40
       repeat_penalty: 1.05
       max_tokens: 3200

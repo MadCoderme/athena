@@ -10,6 +10,7 @@ import io
 import json
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -615,6 +616,38 @@ def run_single_design(
     return record, bundle_files
 
 
+def print_hygiene_breakdown(label: str, records: list[dict[str, Any]], hygiene_key: str = "hygiene_v1") -> dict[str, int]:
+    """Print exact H1..H8 / PARSE_FAIL / RENDER_FAIL counts across a batch of records."""
+    counts: Counter[str] = Counter()
+    clean = 0
+    for r in records:
+        issues = (r.get(hygiene_key) or {}).get("issues") or []
+        if not issues:
+            clean += 1
+        else:
+            for iss in issues:
+                counts[str(iss.get("code") or "UNKNOWN")] += 1
+    parts = ", ".join(f"{k}:{v}" for k, v in counts.most_common()) or "none"
+    log(f"[hygiene_diag:{label}] clean={clean}/{len(records)} | codes=[{parts}]")
+    return dict(counts)
+
+
+def format_benchmark_table(summary_stats: dict[str, dict[str, Any]]) -> str:
+    """Render clean plain-text comparison table for Kaggle stdout."""
+    header = "model | aggregate_tok_s | amortized_sec_per_design | est_designs_per_12h | clean_hygiene_rate | avg_html_tokens"
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for mk, st in summary_stats.items():
+        lines.append(
+            f"{mk} | {st.get('aggregate_tok_s', 0.0):.1f} | "
+            f"{st.get('avg_sec_per_design', 0.0):.2f}s | "
+            f"{st.get('est_designs_per_12h', 0)} | "
+            f"{st.get('clean_hygiene_rate', '0.0%')} | "
+            f"{st.get('avg_html_tokens', 0)}"
+        )
+    return "\n".join(lines)
+
+
 def run_batch_for_model(
     work_items: list[RefImageItem],
     model_key: str,
@@ -631,6 +664,7 @@ def run_batch_for_model(
     request_timeout_s: int = 300,
     chat_fn: Callable[..., ChatResult] = chat_completion,
     restart_server_fn: Optional[Callable[[int], str]] = None,
+    base_urls: Optional[list[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, Path]], float]:
     """Run Turn 1 concurrently across `work_items`, then conditional Turn 2 batch.
 
@@ -660,20 +694,24 @@ def run_batch_for_model(
         ]
         t1_jobs.append((item, ref_b64, msgs))
 
-    # Phase 1: Concurrent Turn-1 LLM calls
-    log(f"[{model_key}] Phase 1: running Turn 1 on {len(t1_jobs)} design(s) with parallel={turn1_parallel}...")
+    # Phase 1: Concurrent Turn-1 LLM calls (round-robin across all replicas, e.g. :8080 + :8081)
+    urls = list(base_urls) if base_urls else [base_url]
+    log(
+        f"[{model_key}] Phase 1: running Turn 1 on {len(t1_jobs)} design(s) "
+        f"with parallel={turn1_parallel} across {len(urls)} replica(s): {urls}"
+    )
     t1_results: dict[str, ChatResult] = {}
     workers_t1 = max(1, min(turn1_parallel, len(t1_jobs)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers_t1) as pool:
         future_map = {
             pool.submit(
                 chat_fn,
-                base_url=base_url,
+                base_url=urls[idx % len(urls)],
                 messages=msgs,
                 sampling=t1_sampling,
                 timeout_s=request_timeout_s,
             ): item.ref_id
-            for item, _, msgs in t1_jobs
+            for idx, (item, _, msgs) in enumerate(t1_jobs)
         }
         for fut in concurrent.futures.as_completed(future_map):
             rid = future_map[fut]
@@ -958,9 +996,9 @@ def run_master_study_pipeline(
             m_cfg = models_cfg["models"][mk]
             log(f"\n=== Starting model preset: {mk} ({m_cfg.get('display_name', '')}) ===")
 
-            t1_par = int(parallel_override or server_cfg.get("parallel", 4))
-            t2_par = int(min(t1_par, server_cfg.get("turn2_parallel", 2)))
-            with LlamaServerManager(mk, m_cfg, server_cfg, parallel_override=t1_par) as srv:
+            with LlamaServerManager(mk, m_cfg, server_cfg, parallel_override=parallel_override) as srv:
+                t1_par = srv.total_parallel_slots
+                t2_par = int(min(t1_par, server_cfg.get("turn2_parallel", 2)))
                 model_recs: list[dict[str, Any]] = []
                 shard_idx = sum(1 for s in ckpt.cursor.get("shards", []) if s.get("model_key") == mk)
 
@@ -988,6 +1026,7 @@ def run_master_study_pipeline(
                 def _restart_for_t2(new_par: int) -> str:
                     srv.stop()
                     srv.server_cfg["parallel"] = int(new_par)
+                    srv.server_cfg["parallel_per_gpu"] = int(new_par)
                     srv.start()
                     return srv.base_url
 
@@ -999,6 +1038,7 @@ def run_master_study_pipeline(
                         model_key=mk,
                         model_cfg=m_cfg,
                         base_url=srv.base_url,
+                        base_urls=srv.base_urls,
                         renderer=renderer,
                         font_families=font_families,
                         workdir=workdir,
@@ -1008,7 +1048,7 @@ def run_master_study_pipeline(
                         turn1_parallel=t1_par,
                         turn2_parallel=t2_par,
                         request_timeout_s=int(server_cfg.get("request_timeout_s", 300)),
-                        restart_server_fn=_restart_for_t2 if t1_par > t2_par else None,
+                        restart_server_fn=_restart_for_t2 if (srv.replica_mode != "dual_t4" and t1_par > t2_par) else None,
                     )
                     for rec in recs:
                         _append_result_jsonl(workdir / "runs" / mk / "results.jsonl", rec)
@@ -1017,13 +1057,38 @@ def run_master_study_pipeline(
                     ckpt.commit_shard(mk, shard_idx, recs, b_files)
                     shard_idx += 1
 
+                # Print exact H1..H8 Turn-1 hygiene breakdown
+                print_hygiene_breakdown(f"{mk}:v1", model_recs, hygiene_key="hygiene_v1")
                 records_by_model[mk] = model_recs
                 avg_sec = round(sum(r["gen_time_s"] for r in model_recs) / len(model_recs), 2) if model_recs else 0.0
-                clean_v2 = sum(1 for r in model_recs if r.get("status") == "OK")
+                total_wall = sum(r["gen_time_s"] for r in model_recs)
+                total_comp_toks = sum(
+                    int((r.get("usage_v1") or {}).get("completion_tokens", 0))
+                    + int((r.get("usage_v2") or {}).get("completion_tokens", 0))
+                    for r in model_recs
+                )
+                agg_tok_s = round(total_comp_toks / total_wall, 2) if total_wall > 0 else 0.0
+                est_12h = int((12 * 3600) / avg_sec) if avg_sec > 0 else 0
+                clean_v1 = sum(1 for r in model_recs if not (r.get("hygiene_v1") or {}).get("issues"))
+                clean_ok = sum(1 for r in model_recs if r.get("status") == "OK")
+                clean_rate = f"{(100.0 * clean_v1 / len(model_recs)):.1f}%" if model_recs else "0.0%"
+                avg_html_tok = int(
+                    round(
+                        sum(int(r.get("token_count_v2") or r.get("token_count_v1") or 0) for r in model_recs)
+                        / max(1, len(model_recs))
+                    )
+                )
                 summary_stats[mk] = {
                     "count": len(model_recs),
+                    "replica_mode": srv.replica_mode,
+                    "replicas": len(srv.base_urls),
+                    "aggregate_tok_s": agg_tok_s,
                     "avg_sec_per_design": avg_sec,
-                    "clean_v2_count": clean_v2,
+                    "est_designs_per_12h": est_12h,
+                    "clean_v1_count": clean_v1,
+                    "clean_v2_count": clean_ok,
+                    "clean_hygiene_rate": clean_rate,
+                    "avg_html_tokens": avg_html_tok,
                     "repo_id": srv.repo_id,
                     "model_file": srv.model_file,
                     "mmproj_file": srv.mmproj_file,
@@ -1033,7 +1098,10 @@ def run_master_study_pipeline(
                 ckpt.manifest.setdefault("runs", {})[mk] = summary_stats[mk]
                 sheet = write_single_model_review_html(mk, model_recs, reviews_dir / f"master_study_{mk}.html")
                 ckpt.upload_review_html(sheet)
-                log(f"[{mk}] Review sheet written: {sheet} | avg={avg_sec}s/design | clean_v2={clean_v2}/{len(model_recs)}")
+                log(f"[{mk}] Review sheet written: {sheet} | avg={avg_sec}s/design | agg={agg_tok_s} tok/s | est_12h={est_12h}")
+
+    if summary_stats:
+        log("\n" + format_benchmark_table(summary_stats))
 
     if len(model_keys) > 1:
         ts = time.strftime("%Y%m%d_%H%M%S")

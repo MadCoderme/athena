@@ -409,7 +409,7 @@ def run_vision_smoke_test(base_url: str, timeout_s: int = 90) -> dict[str, Any]:
 
 
 class LlamaServerManager:
-    """Manages a single `llama-server` process split across Kaggle 2x Tesla T4."""
+    """Manages either 1 tensor-split `llama-server` OR 2 independent `dual_t4` replicas (`:8080` + `:8081`)."""
 
     def __init__(
         self,
@@ -422,28 +422,39 @@ class LlamaServerManager:
         self.model_key = model_key
         self.model_cfg = model_cfg
         self.server_cfg = dict(server_cfg)
+        self.replica_mode = str(model_cfg.get("replica_mode") or server_cfg.get("replica_mode") or "split_2t4").strip().lower()
         if parallel_override is not None and parallel_override > 0:
             self.server_cfg["parallel"] = int(parallel_override)
+            self.server_cfg["parallel_per_gpu"] = int(parallel_override)
         self.hf_token = hf_token or os.environ.get("HF_TOKEN") or None
         self.host = str(server_cfg.get("host", "127.0.0.1"))
         self.port = int(server_cfg.get("port", 8080))
         self.base_url = f"http://{self.host}:{self.port}"
-        self._proc: Optional[subprocess.Popen[str]] = None
+        self.base_urls: list[str] = [self.base_url]
+        self._procs: list[subprocess.Popen[str]] = []
         self.repo_id = ""
         self.model_file = ""
         self.mmproj_file = ""
         self.smoke_report: dict[str, Any] = {}
+        self.smoke_reports: list[dict[str, Any]] = []
         self.vram_after_load: list[dict[str, Any]] = []
 
-    def _wait_health(self, timeout_s: int = 240) -> None:
+    @property
+    def total_parallel_slots(self) -> int:
+        if self.replica_mode == "dual_t4":
+            per_gpu = int(self.model_cfg.get("parallel_per_gpu") or self.server_cfg.get("parallel_per_gpu") or 4)
+            return max(1, len(self.base_urls)) * per_gpu
+        return int(self.server_cfg.get("parallel", 4))
+
+    def _wait_health(self, base_url: str, proc: subprocess.Popen[str], timeout_s: int = 240) -> None:
         deadline = time.monotonic() + timeout_s
-        health_url = f"{self.base_url}/health"
+        health_url = f"{base_url}/health"
         while time.monotonic() < deadline:
-            if self._proc is not None and self._proc.poll() is not None:
+            if proc.poll() is not None:
                 stderr_tail = ""
-                if self._proc.stderr is not None:
-                    stderr_tail = self._proc.stderr.read()[-1500:]
-                raise RuntimeError(f"llama-server exited early (code={self._proc.returncode}):\n{stderr_tail}")
+                if proc.stderr is not None:
+                    stderr_tail = proc.stderr.read()[-1500:]
+                raise RuntimeError(f"llama-server exited early at {base_url} (code={proc.returncode}):\n{stderr_tail}")
             try:
                 with urllib.request.urlopen(health_url, timeout=3) as resp:
                     if resp.status == 200:
@@ -452,6 +463,50 @@ class LlamaServerManager:
                 pass
             time.sleep(2.0)
         raise TimeoutError(f"llama-server did not become healthy within {timeout_s}s at {health_url}")
+
+    def _build_cmd(
+        self,
+        llama_bin: Path,
+        model_path: Path,
+        mmproj_path: Path,
+        port: int,
+        parallel: int,
+        single_gpu: bool,
+    ) -> list[str]:
+        ctx_size = int(self.model_cfg.get("ctx_size") or self.server_cfg.get("context_size", 16384))
+        cmd = [
+            str(llama_bin),
+            "-m", str(model_path),
+            "--mmproj", str(mmproj_path),
+            "--host", self.host,
+            "--port", str(port),
+            "--jinja",
+            "-c", str(ctx_size),
+            "-b", str(int(self.server_cfg.get("batch_size", 2048))),
+            "-ub", str(int(self.server_cfg.get("ubatch_size", 2048))),
+            "-ngl", str(int(self.server_cfg.get("n_gpu_layers", 99))),
+            "--no-mmap",
+            "--parallel", str(parallel),
+            "--cache-type-k", str(self.server_cfg.get("cache_type_k", "f16")),
+            "--cache-type-v", str(self.server_cfg.get("cache_type_v", "f16")),
+            "--image-min-tokens", str(int(self.server_cfg.get("image_min_tokens", 280))),
+            "--image-max-tokens", str(int(self.server_cfg.get("image_max_tokens", 512))),
+        ]
+        if not single_gpu:
+            cmd.extend([
+                "--split-mode", str(self.server_cfg.get("split_mode", "layer")),
+                "--tensor-split", str(self.server_cfg.get("tensor_split", "1,1")),
+            ])
+        reasoning_mode = str(
+            self.model_cfg.get("reasoning_mode")
+            or self.server_cfg.get("reasoning_mode")
+            or ""
+        ).strip().lower()
+        if reasoning_mode in {"off", "none", "0"}:
+            cmd.extend(["--reasoning", "off"])
+        elif self.server_cfg.get("reasoning_budget"):
+            cmd.extend(["--reasoning-budget", str(int(self.server_cfg["reasoning_budget"]))])
+        return cmd
 
     def start(self) -> dict[str, Any]:
         self.stop()
@@ -471,75 +526,91 @@ class LlamaServerManager:
             repo_url=str(self.server_cfg.get("llama_cpp_repo", "https://github.com/ggml-org/llama.cpp.git")),
             cache_env=str(self.server_cfg.get("llama_server_cache_env", "LLAMA_SERVER_BIN")),
         )
-        cmd = [
-            str(llama_bin),
-            "-m", str(model_path),
-            "--mmproj", str(mmproj_path),
-            "--host", self.host,
-            "--port", str(self.port),
-            "--jinja",
-            "-c", str(int(self.server_cfg.get("context_size", 16384))),
-            "-b", str(int(self.server_cfg.get("batch_size", 2048))),
-            "-ub", str(int(self.server_cfg.get("ubatch_size", 2048))),
-            "-ngl", str(int(self.server_cfg.get("n_gpu_layers", 99))),
-            "--split-mode", str(self.server_cfg.get("split_mode", "layer")),
-            "--tensor-split", str(self.server_cfg.get("tensor_split", "1,1")),
-            "--no-mmap",
-            "--parallel", str(int(self.server_cfg.get("parallel", 1))),
-            "--cache-type-k", str(self.server_cfg.get("cache_type_k", "f16")),
-            "--cache-type-v", str(self.server_cfg.get("cache_type_v", "f16")),
-            "--image-min-tokens", str(int(self.server_cfg.get("image_min_tokens", 280))),
-            "--image-max-tokens", str(int(self.server_cfg.get("image_max_tokens", 512))),
-        ]
-        reasoning_mode = str(self.server_cfg.get("reasoning_mode") or "").strip().lower()
-        if reasoning_mode in {"off", "none", "0"}:
-            cmd.extend(["--reasoning", "off"])
+        health_timeout = int(self.server_cfg.get("health_timeout_s", 240))
+
+        self._procs = []
+        self.base_urls = []
+        self.smoke_reports = []
+
+        if self.replica_mode == "dual_t4":
+            per_gpu = int(self.model_cfg.get("parallel_per_gpu") or self.server_cfg.get("parallel_per_gpu") or 4)
+            specs = [(0, self.port), (1, self.port + 1)]
+            for gpu_idx, port in specs:
+                cmd = self._build_cmd(llama_bin, model_path, mmproj_path, port=port, parallel=per_gpu, single_gpu=True)
+                env = dict(os.environ)
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+                url = f"http://{self.host}:{port}"
+                log(f"[llama-server dual_t4] Launching replica GPU{gpu_idx} on {url}: {' '.join(cmd)}")
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+                )
+                self._procs.append(proc)
+                self.base_urls.append(url)
+            self.base_url = self.base_urls[0]
+            for proc, url in zip(self._procs, self.base_urls):
+                self._wait_health(url, proc, timeout_s=health_timeout)
         else:
-            cmd.extend(["--reasoning-budget", str(int(self.server_cfg.get("reasoning_budget", 512)))])
-        log(f"[llama-server] Launching {self.model_key}: {' '.join(cmd)}")
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            preexec_fn=os.setsid if hasattr(os, "setsid") else None,
-        )
-        self._wait_health(timeout_s=int(self.server_cfg.get("health_timeout_s", 240)))
+            par = int(self.server_cfg.get("parallel", 4))
+            cmd = self._build_cmd(llama_bin, model_path, mmproj_path, port=self.port, parallel=par, single_gpu=False)
+            log(f"[llama-server] Launching {self.model_key}: {' '.join(cmd)}")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+            )
+            self._procs.append(proc)
+            self.base_urls = [self.base_url]
+            self._wait_health(self.base_url, proc, timeout_s=health_timeout)
+
         self.vram_after_load = query_nvidia_smi_vram()
         if self.vram_after_load:
             vram_str = ", ".join(f"GPU{g['index']}:{g['used_mb']}/{g['total_mb']}MB" for g in self.vram_after_load)
             log(f"[nvidia-smi] Loaded VRAM: {vram_str}")
-        # Mandatory vision-projector smoke test before processing ANY design image!
-        self.smoke_report = run_vision_smoke_test(self.base_url)
+
+        # Mandatory vision-projector smoke test on EVERY replica port!
+        for url in self.base_urls:
+            log(f"[vision_smoke] Testing {self.model_key} on {url}...")
+            self.smoke_reports.append(run_vision_smoke_test(url))
+        self.smoke_report = self.smoke_reports[0] if self.smoke_reports else {}
         return {
             "model_key": self.model_key,
+            "replica_mode": self.replica_mode,
+            "base_urls": self.base_urls,
             "repo_id": self.repo_id,
             "model_file": self.model_file,
             "mmproj_file": self.mmproj_file,
             "vram": self.vram_after_load,
             "smoke": self.smoke_report,
+            "smoke_reports": self.smoke_reports,
         }
 
     def stop(self) -> None:
-        if self._proc is None:
+        if not self._procs:
             return
-        log(f"[llama-server] Stopping {self.model_key}...")
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-            else:
-                self._proc.terminate()
-            self._proc.wait(timeout=15)
-        except Exception:
+        log(f"[llama-server] Stopping {len(self._procs)} process(es) for {self.model_key}...")
+        for proc in self._procs:
             try:
                 if hasattr(os, "killpg"):
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 else:
-                    self._proc.kill()
+                    proc.terminate()
+                proc.wait(timeout=15)
             except Exception:
-                pass
-        finally:
-            self._proc = None
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+        self._procs = []
         time.sleep(2.0)
         gpus = query_nvidia_smi_vram()
         if gpus:
