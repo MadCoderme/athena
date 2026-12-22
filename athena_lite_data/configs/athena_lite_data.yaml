@@ -199,6 +199,29 @@ sources:
     domain: "code_replay"
     target_count: 2500
 
+  vlm_raster_to_code:
+    enabled: false  # Enable explicitly via --sources ...,vlm_raster_to_code --raster-manifest <path>
+    priority: "P1_VLM"
+    hf_id: "local:discovered_designs_manifest"
+    origin_type: "vlm_distilled_from_human"
+    license_tier: "permissive"
+    license_note: "VLM-distilled HTML+Tailwind/SVG strictly from verified Creative Commons (CC0/CC-BY/CC-BY-SA) human designs; gated by Takumi+SSIM"
+    domain: "ui_web"
+    target_count: 2000
+    manifest_path: "work/raster_pool/manifest_ready.jsonl"
+    backend: "auto"  # auto | local | api
+    local_model_id: "Qwen/Qwen2.5-VL-7B-Instruct"
+    load_in_4bit: true
+    api_base_env: "VLM_API_BASE"
+    api_key_env: "VLM_API_KEY"
+    api_model_env: "VLM_API_MODEL"
+    default_api_model: "gemini-2.5-flash"
+    enable_self_repair: true
+    repair_if_ssim_below: 0.78
+    min_ssim: 0.72
+    max_new_tokens: 2400
+    include_private_ref: false  # Opt-in via --include-private-ref for Dribbble/Awwwards (kept strictly segregated from permissive OSS shards)
+
 # Negative Hygiene Filter (Style-Preserving! ZERO scalar aesthetic scores!)
 hygiene:
   H1_max_uncovered_char_ratio: 0.10

@@ -28,6 +28,7 @@ from athena_lite_data.src.adapters.modern_ui_repo import ModernUIRepoAdapter
 from athena_lite_data.src.adapters.svg_human import SAgogeAdapter, SVGRepoAdapter, WikipediaSVGAdapter
 from athena_lite_data.src.adapters.tailwind_oss import TailwindOSSAdapter
 from athena_lite_data.src.adapters.vectorgym import VectorGymAdapter
+from athena_lite_data.src.adapters.vlm_raster_to_code import VLMRasterToCodeAdapter
 from athena_lite_data.src.adapters.web_section_extractor import WebSectionExtractorAdapter
 from athena_lite_data.src.adapters.webcode_human import WebCode2MAdapter
 from athena_lite_data.src.adapters.webdev_pref import WebDevPreferenceAdapter
@@ -71,6 +72,12 @@ def _build_adapter(
     tailwind_oss_dirs: Optional[list[str]] = None,
     clone_tailwind_oss: bool = False,
     seed_urls_path: Optional[str] = None,
+    raster_manifest_path: Optional[str] = None,
+    vlm_backend: Optional[str] = None,
+    vlm_model: Optional[str] = None,
+    vlm_no_repair: bool = False,
+    vlm_min_ssim: Optional[float] = None,
+    include_private_ref: bool = False,
 ):
     sc = cfg_sources[name]
     cls_map = {
@@ -99,6 +106,20 @@ def _build_adapter(
         )
     if name == "web_section_extractor":
         return WebSectionExtractorAdapter(sc, seed=seed, token=token, seed_urls_path=seed_urls_path or None, workdir=workdir)
+    if name == "vlm_raster_to_code":
+        return VLMRasterToCodeAdapter(
+            sc,
+            seed=seed,
+            token=token,
+            manifest_path=raster_manifest_path or None,
+            workdir=workdir,
+            backend_override=vlm_backend or None,
+            model_override=vlm_model or None,
+            enable_self_repair=(False if vlm_no_repair else None),
+            min_ssim=vlm_min_ssim,
+            include_nc=include_nc,
+            include_private_ref=include_private_ref or None,
+        )
     if name == "wikipedia_svg":
         return WikipediaSVGAdapter(sc, seed=seed, token=token, include_nc=include_nc)
     if name not in cls_map:
@@ -142,10 +163,20 @@ def main() -> int:
     ap.add_argument("--tailwind-oss-dir", type=str, default="", help="Comma-separated local Tailwind OSS repo/component directories")
     ap.add_argument("--clone-tailwind-oss", action="store_true", help="Shallow-clone hyperui/tailblocks/flowbite/play-tailwind into <workdir>/repos")
     ap.add_argument("--seed-urls", type=str, default="", help="Path to seed_urls.txt for Playwright web_section_extractor")
+    ap.add_argument("--raster-manifest", type=str, default="", help="Path to manifest_ready.jsonl for vlm_raster_to_code")
+    ap.add_argument("--vlm-backend", type=str, default="", choices=["", "auto", "local", "api"], help="VLM backend override for vlm_raster_to_code")
+    ap.add_argument("--vlm-model", type=str, default="", help="Optional VLM model ID override (local HF ID or API model)")
+    ap.add_argument("--vlm-no-repair", action="store_true", help="Disable 1-shot visual self-repair in vlm_raster_to_code")
+    ap.add_argument("--vlm-min-ssim", type=float, default=None, help="Override SSIM acceptance floor for vlm_raster_to_code")
     ap.add_argument("--samples-per-source", type=int, default=0, help="Override cap per source")
     ap.add_argument("--log-every", type=int, default=0, help="Progress log cadence (non-TTY/Kaggle mode)")
     ap.add_argument("--max-scan-multiplier", type=int, default=25, help="Max rows scanned per requested sample before stopping a sparse stream")
     ap.add_argument("--include-nc", action="store_true", help="Enable cc-by-nc-4.0 research-only datasets")
+    ap.add_argument(
+        "--include-private-ref",
+        action="store_true",
+        help="Allow private_reference raster designs (e.g., Dribbble/Awwwards) in vlm_raster_to_code — kept strictly segregated as license_tier=private_reference",
+    )
     ap.add_argument("--compile-odyssey-gfx", action="store_true", help="Enable optional Catmull-Rom spline refit")
     ap.add_argument("--dry-run", action="store_true", help="Run small live smoke pass without full ingest")
     ap.add_argument("--no-upload", action="store_true", help="Disable Hugging Face Hub uploads (local state only)")
@@ -240,6 +271,12 @@ def main() -> int:
                     workdir=workdir, modern_ui_dirs=modern_ui_dirs,
                     tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
                     seed_urls_path=args.seed_urls or None,
+                    raster_manifest_path=args.raster_manifest or None,
+                    vlm_backend=args.vlm_backend or None,
+                    vlm_model=args.vlm_model or None,
+                    vlm_no_repair=args.vlm_no_repair,
+                    vlm_min_ssim=args.vlm_min_ssim,
+                    include_private_ref=args.include_private_ref,
                 )
                 rep = adapter.probe_schema(max_rows=3)
                 probe_reports.append(rep.to_dict())
@@ -301,6 +338,12 @@ def main() -> int:
                     workdir=workdir, modern_ui_dirs=modern_ui_dirs,
                     tailwind_oss_dirs=tailwind_oss_dirs, clone_tailwind_oss=args.clone_tailwind_oss,
                     seed_urls_path=args.seed_urls or None,
+                    raster_manifest_path=args.raster_manifest or None,
+                    vlm_backend=args.vlm_backend or None,
+                    vlm_model=args.vlm_model or None,
+                    vlm_no_repair=args.vlm_no_repair,
+                    vlm_min_ssim=args.vlm_min_ssim,
+                    include_private_ref=args.include_private_ref,
                 )
                 cur = ckpt.get_source_cursor(src_name) if args.resume else {"row_idx": -1, "shard_idx": 0, "total_processed": 0}
                 skip = int(cur.get("row_idx", -1)) + 1

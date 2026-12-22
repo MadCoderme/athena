@@ -134,11 +134,24 @@ _JS_DISTILL_SECTION = """
     'row', 'nowrap', 'start', 'stretch', '1', 'solid', 'rgb(0, 0, 0)'
   ]);
 
+  function effectiveBackground(el) {
+    let cur = el;
+    while (cur && cur !== document) {
+      const bg = getComputedStyle(cur).backgroundColor;
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return bg;
+      cur = cur.parentElement;
+    }
+    return 'rgb(255, 255, 255)';
+  }
+
   function compactStyle(el, isRoot) {
     const cs = getComputedStyle(el);
     const out = [];
     for (const prop of KEEP_PROPS) {
-      const val = cs.getPropertyValue(prop);
+      let val = cs.getPropertyValue(prop);
+      if (isRoot && prop === 'background-color' && (!val || val === 'rgba(0, 0, 0, 0)' || val === 'transparent')) {
+        val = effectiveBackground(el);
+      }
       if (!val || (!isRoot && DEFAULTS.has(val.trim()))) continue;
       if (prop === 'position' && val === 'relative' && !isRoot) continue;
       if (prop === 'background-image' && val === 'none') continue;

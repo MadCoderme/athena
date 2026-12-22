@@ -1,14 +1,92 @@
-# Curated 10-URL pilot seed list for Athena Lite Playwright Live-Site Section Extractor
+# Curated Multi-Style Seed URL List for Athena Lite Playwright Live-Site Section Extractor
+# Format: one https:// URL per line (# comments and blank lines ignored).
+# Respects robots.txt with polite rate-limiting (delay_seconds in athena_lite_data.yaml).
 # Strictly tagged license_tier = "private_reference" (private repo only — never mixed into permissive shards!).
-# Respects robots.txt with polite 2s rate-limiting.
 
+# --- Dark Luxury / High-Craft SaaS ---
 https://linear.app
 https://resend.com
 https://raycast.com
-https://cal.com
-https://supabase.com
 https://vercel.com
-https://stripe.com
-https://tailwindui.com
-https://dub.co
+https://framer.com
+https://arc.net
+https://cron.com
+https://superhuman.com
+https://loom.com
+https://pitch.com
+https://zed.dev
+https://warp.dev
+https://cursor.com
+https://v0.dev
+https://railway.app
+https://fly.io
+https://render.com
+
+# --- Clean Developer / Technical / Docs ---
+https://supabase.com
+https://planetscale.com
+https://neon.tech
+https://turso.tech
+https://upstash.com
 https://mintlify.com
+https://clerk.com
+https://workos.com
+https://trigger.dev
+https://inngest.com
+https://posthog.com
+https://sentry.io
+https://axiom.co
+https://tinybird.co
+https://dub.co
+
+# --- Fintech / Corporate Clean / Enterprise ---
+https://stripe.com
+https://ramp.com
+https://mercury.com
+https://brex.com
+https://plaid.com
+https://wise.com
+https://deel.com
+https://rippling.com
+https://attio.com
+https://cal.com
+https://intercom.com
+https://figma.com
+https://webflow.com
+https://notion.so
+https://airtable.com
+
+# --- Editorial / Minimalist / Typography-Forward ---
+https://read.cv
+https://are.na
+https://sub.club
+https://cosmos.so
+https://typewolf.com
+https://fontsinuse.com
+https://itsnicethat.com
+https://monocle.com
+https://kottke.org
+
+# --- Playful / Bold / Neo-Brutalist / Indie ---
+https://gumroad.com
+https://lemonsqueezy.com
+https://polar.sh
+https://buttons.gallery
+https://contra.com
+https://bento.me
+https://whimsical.com
+https://excalidraw.com
+https://tldraw.com
+https://rive.app
+https://jitter.video
+https://spline.design
+
+# --- Design Showcase Directories (browse manually to add more bespoke studio/portfolio URLs) ---
+# https://minimal.gallery
+# https://godly.website
+# https://land-book.com
+# https://onepagelove.com
+# https://mobbin.com
+# https://layers.to
+# https://siteinspire.com
+# https://www.awwwards.com

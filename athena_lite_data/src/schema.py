@@ -18,6 +18,7 @@ class OriginType(str, Enum):
     HUMAN_AUTHORED = "human_authored"
     HUMAN_PREFERRED = "human_preferred"
     CURATED_TEACHER = "curated_teacher"
+    VLM_DISTILLED_FROM_HUMAN = "vlm_distilled_from_human"
     SYNTHETIC_REPLAY = "synthetic_replay"
 
 
@@ -65,6 +66,8 @@ class ReasonCode(str, Enum):
     EXCLUDED_NC_LICENSE = "EXCLUDED_NC_LICENSE"
     SCHEMA_SKIP = "SCHEMA_SKIP"
     LATEX_COMPILE_FAIL = "LATEX_COMPILE_FAIL"
+    LOW_SSIM_FIDELITY = "LOW_SSIM_FIDELITY"
+    LICENSE_NOT_PERMISSIVE = "LICENSE_NOT_PERMISSIVE"
 
 
 def make_sample_id(source_name: str, source_item_id: str) -> str:

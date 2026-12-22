@@ -632,24 +632,36 @@ def compile_and_verify_records(
                 rec.split_assigned = "long_ctx_reserve"
 
             if render_ok and native_png.exists():
-                # Optional Chromium ground-truth vs Takumi SSIM parity check for web_section_extractor
+                # Optional ground-truth vs Takumi SSIM parity check (web_section_extractor & vlm_raster_to_code)
+                ov_handled = False
                 try:
                     raw_meta = json.loads(rec.raw_metadata_json or "{}")
-                    gt_rel = raw_meta.get("chromium_gt_path") or ""
+                    chrom_rel = raw_meta.get("chromium_gt_path") or ""
+                    src_raster_rel = raw_meta.get("source_raster_path") or ""
+                    gt_rel = chrom_rel or src_raster_rel
                     if gt_rel and (wd / gt_rel).exists():
                         from .adapters.web_section_extractor import compute_ssim_parity
                         ssim_score = compute_ssim_parity(wd / gt_rel, native_png)
-                        details["chromium_ssim"] = ssim_score
+                        details["source_ssim"] = ssim_score
+                        if chrom_rel:
+                            details["chromium_ssim"] = ssim_score
+                        min_ssim = float(raw_meta.get("min_ssim", -1.0))
+                        if (
+                            min_ssim > 0
+                            and bucket == Bucket.ACCEPTED.value
+                            and (ssim_score < 0 or ssim_score < min_ssim)
+                        ):
+                            bucket = Bucket.QUARANTINED_HYGIENE.value
+                            reason = ReasonCode.LOW_SSIM_FIDELITY.value
+                            details["min_ssim"] = min_ssim
+                            rec.bucket = bucket
+                            rec.reason_code = reason
                         rec.hygiene_details_json = json.dumps(details)
-                        if bucket == Bucket.ACCEPTED.value:
-                            # Gate A side-by-side: left = Chromium GT, right = Distilled Takumi re-render
+                        if bucket == Bucket.ACCEPTED.value or reason == ReasonCode.LOW_SSIM_FIDELITY.value:
+                            # Gate A/B/C side-by-side: left = Ground Truth / Source Raster, right = Takumi re-render
                             rec.overlay_path = str(native_png.relative_to(wd))
                             rec.preview_native_path = gt_rel
                             ov_handled = True
-                        else:
-                            ov_handled = False
-                    else:
-                        ov_handled = False
                 except Exception:
                     ov_handled = False
 

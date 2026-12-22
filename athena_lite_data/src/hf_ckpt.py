@@ -112,7 +112,7 @@ def atomic_write_tar_zst(path: str | Path, files: list[tuple[str, Path]], level:
     tmp = target.with_name(f"{target.name}.tmp")
     cctx = zstd.ZstdCompressor(level=level)
     with tmp.open("wb") as raw_fh:
-        with cctx.stream_writer(raw_fh) as zw:
+        with cctx.stream_writer(raw_fh, closefd=False) as zw:
             with tarfile.open(fileobj=zw, mode="w|") as tar:
                 for arcname, local_path in files:
                     tar.add(str(local_path), arcname=arcname)

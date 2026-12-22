@@ -282,7 +282,9 @@ function cardHtml(it, idx) {{
     `<span class="badge ${{it.license_tier === 'research_nc' || it.license_tier === 'private_reference' ? 'nc' : ''}}">${{it.license_tier}}</span>`,
     `<span class="badge">${{it.token_count}} tok</span>`,
     `<span class="badge">${{it.width}}x${{it.height}}</span>`,
-    it.ssim !== undefined && it.ssim >= 0 ? `<span class="badge" style="background:#064e3b;color:#6ee7b7;">SSIM ${{it.ssim.toFixed(3)}}</span>` : "",
+    it.ssim !== undefined && it.ssim >= 0
+      ? `<span class="badge" style="${{it.reason_code === 'LOW_SSIM_FIDELITY' ? 'background:#78350f;color:#fde68a;' : 'background:#064e3b;color:#6ee7b7;'}}">SSIM ${{it.ssim.toFixed(3)}}</span>`
+      : "",
     `<span class="badge ${{it.bucket !== 'accepted' ? 'warn' : ''}}">${{it.reason_code}}</span>`,
   ].join("");
   const rightUri = (showPaintOverlay && it.paint_overlay_uri) ? it.paint_overlay_uri : it.overlay_uri;
@@ -386,7 +388,12 @@ def _build_cards(records: list[CanonicalRecord], workdir: Path, prefer_512: bool
         meta_line = f"{r.source_item_id} · task={r.task_type} · subs={len(json.loads(r.font_substitutions_json or '[]'))}"
         try:
             hyg = json.loads(r.hygiene_details_json or "{}")
-            ssim_val = float(hyg["chromium_ssim"]) if "chromium_ssim" in hyg else -1.0
+            if "source_ssim" in hyg:
+                ssim_val = float(hyg["source_ssim"])
+            elif "chromium_ssim" in hyg:
+                ssim_val = float(hyg["chromium_ssim"])
+            else:
+                ssim_val = -1.0
         except Exception:
             ssim_val = -1.0
         cards.append(

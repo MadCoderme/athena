@@ -1,0 +1,524 @@
+"""`llama-server` lifecycle manager for Kaggle 2x Tesla T4 (sm_75 Turing).
+
+Responsibilities:
+  1. Locate or build `llama-server` with CUDA `sm_75` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`).
+  2. Query Hugging Face repo files dynamically via `huggingface_hub.list_repo_files()` to select
+     matching quant GGUF + sibling `mmproj` GGUF files (never blind hardcoded filenames).
+  3. Clean old weights in `/kaggle/tmp/models/` when switching models if free disk < 25 GB.
+  4. Launch `llama-server` across both T4 GPUs (`--split-mode layer --tensor-split 1,1 -ngl 99 --no-mmap`).
+  5. Wait for `/health` == 200 OK, run mandatory synthetic vision-projector smoke test
+     (`"ODYSSEY"` `#E63946` on `#1D3557`), record `nvidia-smi` VRAM + `prefill_tok_s` / `decode_tok_s`.
+  6. Shut down cleanly and verify VRAM is freed before switching models.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from huggingface_hub import hf_hub_download, list_repo_files
+except ImportError:  # pragma: no cover
+    hf_hub_download = None  # type: ignore[assignment]
+    list_repo_files = None  # type: ignore[assignment]
+
+
+class VisionSmokeTestError(RuntimeError):
+    """Raised loudly if a loaded model's `mmproj` fails the synthetic color/text test."""
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def make_vision_smoke_png(width: int = 384, height: int = 192) -> bytes:
+    """Create crisp synthetic PNG: bold `#E63946` (red) text `"ODYSSEY"` on `#1D3557` (blue) background."""
+    im = Image.new("RGB", (width, height), "#1D3557")
+    draw = ImageDraw.Draw(im)
+    # Try bundled bold font first, fallback to PIL default
+    font_candidates = [
+        Path(__file__).resolve().parents[1] / "assets" / "fonts" / "inter-latin-700-normal.woff2",
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+    ]
+    font: Any = None
+    for fc in font_candidates:
+        if fc.exists() and fc.suffix.lower() in {".ttf", ".otf"}:
+            try:
+                font = ImageFont.truetype(str(fc), 56)
+                break
+            except Exception:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=56)
+        except Exception:
+            font = ImageFont.load_default()
+    text = "ODYSSEY"
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    x = max(8, (width - tw) // 2)
+    y = max(8, (height - th) // 2 - bbox[1])
+    draw.text((x, y), text, fill="#E63946", font=font)
+    # Thick red bottom accent bar so color perception is unmistakable even at low res
+    draw.rectangle([24, height - 28, width - 24, height - 16], fill="#E63946")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def select_gguf_and_mmproj(
+    repo_files: list[str],
+    quant_prefs: list[str],
+    mmproj_prefs: list[str],
+) -> tuple[str, str]:
+    """Dynamically pick best single-file quant GGUF + matching `mmproj` GGUF from repo file listing."""
+    ggufs = [f for f in repo_files if f.lower().endswith(".gguf")]
+    mmprojs = [f for f in ggufs if "mmproj" in f.lower()]
+    # Exclude sharded part-00002+ for primary matching; prefer standalone single GGUF first
+    model_ggufs = [f for f in ggufs if "mmproj" not in f.lower()]
+    if not model_ggufs:
+        raise FileNotFoundError(f"No model .gguf files found in repo files: {repo_files[:15]}")
+    if not mmprojs:
+        raise FileNotFoundError(f"No mmproj .gguf files found in repo files: {repo_files[:15]}")
+
+    def _pick(candidates: list[str], prefs: list[str]) -> str:
+        # Prefer non-split single files first when possible
+        singles = [c for c in candidates if "-00001-of-" not in c and "-00002-of-" not in c]
+        pool = singles if singles else [c for c in candidates if "-00002-of-" not in c and "-00003-of-" not in c]
+        if not pool:
+            pool = candidates
+        for pref in prefs:
+            matches = [c for c in pool if pref.lower() in Path(c).name.lower()]
+            if matches:
+                return sorted(matches)[0]
+        return sorted(pool)[0]
+
+    return _pick(model_ggufs, quant_prefs), _pick(mmprojs, mmproj_prefs)
+
+
+def resolve_repo_and_files(
+    model_cfg: dict[str, Any],
+    token: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Query HF Hub dynamically (with fallback repos) to find `(repo_id, model_file, mmproj_file)`."""
+    if list_repo_files is None:
+        raise ImportError("huggingface_hub is required to inspect HF GGUF repositories.")
+    repos = [model_cfg["hf_repo"], *(model_cfg.get("fallback_repos") or [])]
+    last_err: Optional[Exception] = None
+    for repo in repos:
+        try:
+            files = list_repo_files(repo, repo_type="model", token=token or None)
+            model_file, mmproj_file = select_gguf_and_mmproj(
+                files,
+                list(model_cfg.get("quant_preferences") or ["Q4_K_M", "Q4_0"]),
+                list(model_cfg.get("mmproj_preferences") or ["mmproj", "F16"]),
+            )
+            log(f"[hf_gguf] Selected repo={repo} | model={model_file} | mmproj={mmproj_file}")
+            return repo, model_file, mmproj_file
+        except Exception as exc:
+            last_err = exc
+            log(f"[hf_gguf] Repo {repo} check failed: {exc}")
+    raise RuntimeError(f"Could not resolve GGUF + mmproj across repos {repos}: {last_err}")
+
+
+def get_free_disk_gb(path: Path) -> float:
+    path.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(str(path))
+    return usage.free / (1024 ** 3)
+
+
+def query_nvidia_smi_vram() -> list[dict[str, Any]]:
+    """Return per-GPU VRAM usage from `nvidia-smi`, or empty list if no NVIDIA GPU present."""
+    if shutil.which("nvidia-smi") is None:
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        gpus: list[dict[str, Any]] = []
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4:
+                gpus.append(
+                    {
+                        "index": int(parts[0]),
+                        "name": parts[1],
+                        "used_mb": int(parts[2]),
+                        "total_mb": int(parts[3]),
+                    }
+                )
+        return gpus
+    except Exception:
+        return []
+
+
+def maybe_prune_models_dir(models_dir: Path, keep_repo_slug: str, min_free_gb: float = 25.0) -> None:
+    free_gb = get_free_disk_gb(models_dir)
+    if free_gb >= min_free_gb:
+        return
+    log(f"[disk] Free disk {free_gb:.1f} GB < {min_free_gb:.1f} GB — pruning old model weights in {models_dir}")
+    for child in sorted(models_dir.iterdir()):
+        if child.name == keep_repo_slug:
+            continue
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+    log(f"[disk] Free disk after prune: {get_free_disk_gb(models_dir):.1f} GB")
+
+
+def download_model_pair(
+    repo_id: str,
+    model_file: str,
+    mmproj_file: str,
+    models_dir: Path,
+    token: Optional[str] = None,
+    min_free_disk_gb: float = 25.0,
+) -> tuple[Path, Path]:
+    if hf_hub_download is None:
+        raise ImportError("huggingface_hub is required to download GGUF files.")
+    slug = repo_id.replace("/", "__")
+    maybe_prune_models_dir(models_dir, keep_repo_slug=slug, min_free_gb=min_free_disk_gb)
+    local_dir = models_dir / slug
+    local_dir.mkdir(parents=True, exist_ok=True)
+
+    log(f"[download] Fetching {repo_id} :: {model_file} -> {local_dir}")
+    model_path = Path(
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=model_file,
+            local_dir=str(local_dir),
+            token=token or None,
+        )
+    )
+    log(f"[download] Fetching {repo_id} :: {mmproj_file} -> {local_dir}")
+    mmproj_path = Path(
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=mmproj_file,
+            local_dir=str(local_dir),
+            token=token or None,
+        )
+    )
+    return model_path, mmproj_path
+
+
+def find_or_build_llama_server(
+    build_root: Path = Path("/kaggle/tmp/llama.cpp"),
+    repo_url: str = "https://github.com/ggml-org/llama.cpp.git",
+    cache_env: str = "LLAMA_SERVER_BIN",
+) -> Path:
+    """Locate an existing CUDA `llama-server` binary or compile `llama.cpp` targeting Turing `sm_75`."""
+    env_bin = os.environ.get(cache_env, "").strip()
+    if env_bin and Path(env_bin).exists():
+        log(f"[llama-server] Using cached binary from ${cache_env}: {env_bin}")
+        return Path(env_bin)
+
+    built_bin = build_root / "build" / "bin" / "llama-server"
+    if built_bin.exists():
+        log(f"[llama-server] Found existing binary: {built_bin}")
+        return built_bin
+
+    sys_bin = shutil.which("llama-server")
+    if sys_bin:
+        log(f"[llama-server] Found on PATH: {sys_bin}")
+        return Path(sys_bin)
+
+    log(f"[llama-server] Cloning and compiling {repo_url} for CUDA sm_75 (Turing T4)...")
+    if not build_root.exists():
+        build_root.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(build_root)])
+    nproc = str(os.cpu_count() or 4)
+    subprocess.check_call(
+        [
+            "cmake",
+            "-B",
+            "build",
+            "-DGGML_CUDA=ON",
+            "-DCMAKE_CUDA_ARCHITECTURES=75",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ],
+        cwd=str(build_root),
+    )
+    subprocess.check_call(
+        ["cmake", "--build", "build", "--config", "Release", "-j", nproc, "--target", "llama-server"],
+        cwd=str(build_root),
+    )
+    if not built_bin.exists():
+        raise FileNotFoundError(f"Build succeeded but binary not found at {built_bin}")
+    return built_bin
+
+
+@dataclass
+class ChatResult:
+    content: str
+    reasoning_content: str = ""
+    elapsed_s: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    prefill_tok_s: float = 0.0
+    decode_tok_s: float = 0.0
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+def chat_completion(
+    base_url: str,
+    messages: list[dict[str, Any]],
+    sampling: dict[str, Any],
+    timeout_s: int = 300,
+    max_retries: int = 3,
+) -> ChatResult:
+    """Call OpenAI-compatible `llama-server` `/v1/chat/completions` and extract text + timings."""
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    payload: dict[str, Any] = {
+        "messages": messages,
+        "temperature": float(sampling.get("temperature", 0.7)),
+        "top_p": float(sampling.get("top_p", 0.95)),
+        "max_tokens": int(sampling.get("max_tokens", 4096)),
+    }
+    if "top_k" in sampling:
+        payload["top_k"] = int(sampling["top_k"])
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        t0 = time.monotonic()
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            elapsed = time.monotonic() - t0
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"Empty choices in llama-server response: {str(data)[:240]}")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            reasoning = str(msg.get("reasoning_content") or "")
+            usage = data.get("usage") or {}
+            timings = data.get("timings") or {}
+            return ChatResult(
+                content=str(content),
+                reasoning_content=reasoning,
+                elapsed_s=round(elapsed, 3),
+                prompt_tokens=int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or timings.get("predicted_n") or 0),
+                prefill_tok_s=round(float(timings.get("prompt_per_second") or 0.0), 2),
+                decode_tok_s=round(float(timings.get("predicted_per_second") or 0.0), 2),
+                raw_response=data,
+            )
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_retries:
+                time.sleep(2.0 * attempt)
+    raise RuntimeError(f"llama-server chat_completion failed after {max_retries} attempts: {last_err}")
+
+
+def run_vision_smoke_test(base_url: str, timeout_s: int = 90) -> dict[str, Any]:
+    """Mandatory vision-projector (`mmproj`) verification on `"ODYSSEY"` `#E63946` on `#1D3557` PNG."""
+    png_bytes = make_vision_smoke_png(384, 192)
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                {
+                    "type": "text",
+                    "text": (
+                        "Read the exact word shown in this image and state both the text color "
+                        "and background color. Be concise."
+                    ),
+                },
+            ],
+        }
+    ]
+    res = chat_completion(
+        base_url=base_url,
+        messages=messages,
+        sampling={"temperature": 0.0, "top_p": 1.0, "max_tokens": 128},
+        timeout_s=timeout_s,
+    )
+    combined = (res.content + " " + res.reasoning_content).lower()
+    has_word = "odyssey" in combined
+    has_red = any(tok in combined for tok in ["red", "crimson", "coral", "e63946", "scarlet"])
+    has_blue = any(tok in combined for tok in ["blue", "navy", "1d3557", "indigo", "slate"])
+    passed = has_word and has_red and has_blue
+    report = {
+        "passed": passed,
+        "has_word_odyssey": has_word,
+        "has_red": has_red,
+        "has_blue": has_blue,
+        "response_preview": res.content.strip()[:240],
+        "prefill_tok_s": res.prefill_tok_s,
+        "decode_tok_s": res.decode_tok_s,
+        "elapsed_s": res.elapsed_s,
+    }
+    if not passed:
+        raise VisionSmokeTestError(
+            f"VISION SMOKE TEST FAILED (broken mmproj?): {json.dumps(report, ensure_ascii=False)}"
+        )
+    log(
+        f"[vision_smoke] PASS | text='ODYSSEY' red+blue verified | "
+        f"prefill={res.prefill_tok_s} tok/s decode={res.decode_tok_s} tok/s"
+    )
+    return report
+
+
+class LlamaServerManager:
+    """Manages a single `llama-server` process split across Kaggle 2x Tesla T4."""
+
+    def __init__(
+        self,
+        model_key: str,
+        model_cfg: dict[str, Any],
+        server_cfg: dict[str, Any],
+        hf_token: Optional[str] = None,
+    ):
+        self.model_key = model_key
+        self.model_cfg = model_cfg
+        self.server_cfg = server_cfg
+        self.hf_token = hf_token or os.environ.get("HF_TOKEN") or None
+        self.host = str(server_cfg.get("host", "127.0.0.1"))
+        self.port = int(server_cfg.get("port", 8080))
+        self.base_url = f"http://{self.host}:{self.port}"
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self.repo_id = ""
+        self.model_file = ""
+        self.mmproj_file = ""
+        self.smoke_report: dict[str, Any] = {}
+        self.vram_after_load: list[dict[str, Any]] = []
+
+    def _wait_health(self, timeout_s: int = 240) -> None:
+        deadline = time.monotonic() + timeout_s
+        health_url = f"{self.base_url}/health"
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                stderr_tail = ""
+                if self._proc.stderr is not None:
+                    stderr_tail = self._proc.stderr.read()[-1500:]
+                raise RuntimeError(f"llama-server exited early (code={self._proc.returncode}):\n{stderr_tail}")
+            try:
+                with urllib.request.urlopen(health_url, timeout=3) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                pass
+            time.sleep(2.0)
+        raise TimeoutError(f"llama-server did not become healthy within {timeout_s}s at {health_url}")
+
+    def start(self) -> dict[str, Any]:
+        self.stop()
+        models_dir = Path(str(self.server_cfg.get("models_dir", "/kaggle/tmp/models")))
+        self.repo_id, self.model_file, self.mmproj_file = resolve_repo_and_files(
+            self.model_cfg, token=self.hf_token
+        )
+        model_path, mmproj_path = download_model_pair(
+            repo_id=self.repo_id,
+            model_file=self.model_file,
+            mmproj_file=self.mmproj_file,
+            models_dir=models_dir,
+            token=self.hf_token,
+            min_free_disk_gb=float(self.server_cfg.get("min_free_disk_gb_before_switch", 25)),
+        )
+        llama_bin = find_or_build_llama_server(
+            repo_url=str(self.server_cfg.get("llama_cpp_repo", "https://github.com/ggml-org/llama.cpp.git")),
+            cache_env=str(self.server_cfg.get("llama_server_cache_env", "LLAMA_SERVER_BIN")),
+        )
+        cmd = [
+            str(llama_bin),
+            "-m", str(model_path),
+            "--mmproj", str(mmproj_path),
+            "--host", self.host,
+            "--port", str(self.port),
+            "--jinja",
+            "-c", str(int(self.server_cfg.get("context_size", 16384))),
+            "-ngl", str(int(self.server_cfg.get("n_gpu_layers", 99))),
+            "--split-mode", str(self.server_cfg.get("split_mode", "layer")),
+            "--tensor-split", str(self.server_cfg.get("tensor_split", "1,1")),
+            "--no-mmap",
+            "--parallel", str(int(self.server_cfg.get("parallel", 1))),
+            "--cache-type-k", str(self.server_cfg.get("cache_type_k", "q8_0")),
+            "--cache-type-v", str(self.server_cfg.get("cache_type_v", "q8_0")),
+        ]
+        log(f"[llama-server] Launching {self.model_key}: {' '.join(cmd)}")
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+        )
+        self._wait_health(timeout_s=int(self.server_cfg.get("health_timeout_s", 240)))
+        self.vram_after_load = query_nvidia_smi_vram()
+        if self.vram_after_load:
+            vram_str = ", ".join(f"GPU{g['index']}:{g['used_mb']}/{g['total_mb']}MB" for g in self.vram_after_load)
+            log(f"[nvidia-smi] Loaded VRAM: {vram_str}")
+        # Mandatory vision-projector smoke test before processing ANY design image!
+        self.smoke_report = run_vision_smoke_test(self.base_url)
+        return {
+            "model_key": self.model_key,
+            "repo_id": self.repo_id,
+            "model_file": self.model_file,
+            "mmproj_file": self.mmproj_file,
+            "vram": self.vram_after_load,
+            "smoke": self.smoke_report,
+        }
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        log(f"[llama-server] Stopping {self.model_key}...")
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            else:
+                self._proc.terminate()
+            self._proc.wait(timeout=15)
+        except Exception:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                else:
+                    self._proc.kill()
+            except Exception:
+                pass
+        finally:
+            self._proc = None
+        time.sleep(2.0)
+        gpus = query_nvidia_smi_vram()
+        if gpus:
+            vram_str = ", ".join(f"GPU{g['index']}:{g['used_mb']}/{g['total_mb']}MB" for g in gpus)
+            log(f"[nvidia-smi] After shutdown: {vram_str}")
+
+    def __enter__(self) -> "LlamaServerManager":
+        self.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
