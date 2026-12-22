@@ -40,8 +40,8 @@ def test_dual_t4_presets_loaded_cleanly() -> None:
         assert m["hf_repo"] == repo
         assert m["replica_mode"] == "dual_t4"
         assert m["parallel_per_gpu"] == 4
-        assert m["ctx_size"] == 16384
-        assert m["turn1_sampling"]["max_tokens"] == 2400
+        assert m["ctx_size"] == 20480
+        assert m["turn1_sampling"]["max_tokens"] == 4096
 
     srv = LlamaServerManager("qwen35_9b", models["qwen35_9b"], cfg["server"])
     cmd_single = srv._build_cmd(Path("/bin/llama-server"), Path("/tmp/m.gguf"), Path("/tmp/mm.gguf"), 8080, 4, single_gpu=True)
@@ -108,12 +108,13 @@ def test_hygiene_breakdown_and_benchmark_table() -> None:
             "qwen35_9b": {
                 "aggregate_tok_s": 182.4,
                 "avg_sec_per_design": 11.2,
-                "est_designs_per_12h": 3857,
-                "clean_hygiene_rate": "70.0%",
-                "avg_html_tokens": 1420,
+                "t1_complete_pct": "90.0%",
+                "t1_clean_pct": "70.0%",
+                "t2_complete_pct": "100.0%",
+                "t2_clean_pct": "80.0%",
             }
         }
     )
     assert "qwen35_9b" in table
     assert "182.4" in table
-    assert "3857" in table
+    assert "90.0%" in table and "70.0%" in table

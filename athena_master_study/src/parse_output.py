@@ -40,7 +40,14 @@ _UNCLOSED_HTML_FENCE_RE = re.compile(r"```(?:html|htm)?\s*\n([\s\S]+)$", flags=r
 _EXT_URL_RE = re.compile(r"""(?:src|href|url\s*\()\s*(?:=\s*)?["']?\s*(https?://[^"')\s>]+)""", flags=re.IGNORECASE)
 _DATA_IMG_RE = re.compile(r"data:image/", flags=re.IGNORECASE)
 _SCRIPT_RE = re.compile(r"<script\b", flags=re.IGNORECASE)
-_IMPORT_RE = re.compile(r"@import\s+url\s*\(\s*['\"]?https?://", flags=re.IGNORECASE)
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[\s\S]*?</script>", flags=re.IGNORECASE)
+_SELF_CLOSE_SCRIPT_RE = re.compile(r"<script\b[^>]*/>", flags=re.IGNORECASE)
+_EXT_LINK_RE = re.compile(r"<link\b[^>]*href\s*=\s*['\"]https?://[^'\"]+['\"][^>]*/?>", flags=re.IGNORECASE)
+_IMPORT_LINE_RE = re.compile(r"@import\s+url\s*\(\s*['\"]?https?://[^)]+\)\s*;?", flags=re.IGNORECASE)
+_STYLE_BLOCK_RE = re.compile(r"<style[^>]*>([\s\S]*?)</style>", flags=re.IGNORECASE)
+_TW_LEAK_RE = re.compile(
+    r"\b(?:bg-|text-|px-|py-|pt-|pb-|pl-|pr-|mx-|my-|mt-|mb-|ml-|mr-|p-\d|m-\d|gap-|space-x-|space-y-|rounded-|shadow-|grid-cols-|grid-rows-|flex-col|flex-row|items-|justify-|font-(?:bold|semibold|medium|normal|light)|tracking-|leading-|w-\[|h-\[)[A-Za-z0-9\[\]/:.#%-]*"
+)
 _SVG_XMLNS_ALLOW = "http://www.w3.org/2000/svg"
 _XLINK_XMLNS_ALLOW = "http://www.w3.org/1999/xlink"
 
@@ -53,11 +60,14 @@ class ParsedMasterStudy:
     critique: str = ""
     html: str = ""
     truncated: bool = False
+    leaked_cdn: bool = False
+    cdn_warnings: list[str] = field(default_factory=list)
     static_issues: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def parse_ok(self) -> bool:
-        return bool(self.html and not any(i["code"] == "H1_PARSE" for i in self.static_issues))
+        blocking = {"H1_PARSE", "H1_TAILWIND_LEAK"}
+        return bool(self.html and not any(i["code"] in blocking for i in self.static_issues))
 
 
 def strip_thinking(text: str, reasoning_content: str = "") -> tuple[str, str]:
@@ -139,6 +149,42 @@ def _extract_html_with_meta(text: str) -> tuple[str, bool]:
     return "", False
 
 
+def sanitize_leaked_externals(html: str) -> tuple[str, bool, list[str]]:
+    """Strip stray `<script>...</script>`, `@import url(http...)`, and external `<link>` tags.
+
+    Returns `(cleaned_html, leaked_cdn, warnings)`.
+    """
+    if not html:
+        return html, False, []
+    warnings: list[str] = []
+    cleaned = html
+    if _SCRIPT_BLOCK_RE.search(cleaned) or _SELF_CLOSE_SCRIPT_RE.search(cleaned):
+        warnings.append("stripped_script_tag")
+        cleaned = _SCRIPT_BLOCK_RE.sub("", cleaned)
+        cleaned = _SELF_CLOSE_SCRIPT_RE.sub("", cleaned)
+    if _EXT_LINK_RE.search(cleaned):
+        warnings.append("stripped_external_link")
+        cleaned = _EXT_LINK_RE.sub("", cleaned)
+    if _IMPORT_LINE_RE.search(cleaned):
+        warnings.append("stripped_external_import")
+        cleaned = _IMPORT_LINE_RE.sub("", cleaned)
+    return cleaned, bool(warnings), warnings
+
+
+def detect_tailwind_leak_classes(html: str) -> list[str]:
+    """Return distinct Tailwind utility classes used in HTML that are NOT defined in `<style>`."""
+    style_text = "\n".join(_STYLE_BLOCK_RE.findall(html or ""))
+    defined_classes = set(re.findall(r"\.([A-Za-z_][A-Za-z0-9_-]*)", style_text))
+    leaks: set[str] = set()
+    for cm in _CLASS_ATTR_RE.finditer(html or ""):
+        for tok in cm.group(1).split():
+            if tok in defined_classes:
+                continue
+            if _TW_LEAK_RE.fullmatch(tok) or _TW_RE.fullmatch(tok):
+                leaks.add(tok)
+    return sorted(leaks)
+
+
 def check_static_offline_rules(html: str, require_plan: bool = True, design_plan_raw: str = "") -> list[dict[str, str]]:
     """Validate strict Pure-Semantic-HTML + offline rules."""
     issues: list[dict[str, str]] = []
@@ -155,8 +201,6 @@ def check_static_offline_rules(html: str, require_plan: bool = True, design_plan
         issues.append({"code": "H1_PARSE", "message": "Forbidden <script> tag detected."})
     if _DATA_IMG_RE.search(html):
         issues.append({"code": "H1_PARSE", "message": "Forbidden data:image/ base64 blob detected."})
-    if _IMPORT_RE.search(html):
-        issues.append({"code": "H1_PARSE", "message": "Forbidden external @import url(http...) detected."})
 
     # External URL check (explicitly allow SVG XML namespaces)
     ext_hits: list[str] = []
@@ -173,17 +217,13 @@ def check_static_offline_rules(html: str, require_plan: bool = True, design_plan
             }
         )
 
-    # Tailwind utility-class leak check (require >= 3 distinct utility hits to avoid false positives on semantic names)
-    tw_hits: set[str] = set()
-    for cm in _CLASS_ATTR_RE.finditer(html):
-        cls_val = cm.group(1)
-        for tm in _TW_RE.finditer(cls_val):
-            tw_hits.add(tm.group(0))
-    if len(tw_hits) >= 3:
+    # Tailwind utility-class-without-CSS leak check (>= 5 distinct undefined utility classes)
+    tw_leaks = detect_tailwind_leak_classes(html)
+    if len(tw_leaks) >= 5:
         issues.append(
             {
-                "code": "H1_PARSE",
-                "message": f"Tailwind utility classes detected ({', '.join(sorted(tw_hits)[:5])}). Use Pure Semantic HTML + CSS inside <style>.",
+                "code": "H1_TAILWIND_LEAK",
+                "message": f"Undefined Tailwind utility classes detected ({', '.join(tw_leaks[:6])}). Define pure CSS in <style>.",
             }
         )
 
@@ -201,9 +241,10 @@ def parse_master_study_response(
     crit_m = _CRITIQUE_RE.search(cleaned)
     critique = crit_m.group(1).strip() if crit_m else ""
     html, truncated = _extract_html_with_meta(cleaned)
+    html, leaked_cdn, cdn_warnings = sanitize_leaked_externals(html)
     issues = check_static_offline_rules(html, require_plan=require_plan, design_plan_raw=plan_raw)
     if truncated:
-        issues.append({"code": "H1_PARSE", "message": "HTML output appears truncated (unclosed fence or missing </html>)."})
+        issues.append({"code": "H1_INCOMPLETE", "message": "HTML output appears truncated (unclosed fence or missing </html>)."})
     return ParsedMasterStudy(
         thinking=thinking,
         design_plan_raw=plan_raw,
@@ -211,6 +252,8 @@ def parse_master_study_response(
         critique=critique,
         html=html,
         truncated=truncated,
+        leaked_cdn=leaked_cdn,
+        cdn_warnings=cdn_warnings,
         static_issues=issues,
     )
 

@@ -310,6 +310,10 @@ def chat_completion(
         payload["top_k"] = int(sampling["top_k"])
     if "repeat_penalty" in sampling:
         payload["repeat_penalty"] = float(sampling["repeat_penalty"])
+    if "presence_penalty" in sampling:
+        payload["presence_penalty"] = float(sampling["presence_penalty"])
+    if "chat_template_kwargs" in sampling and isinstance(sampling["chat_template_kwargs"], dict):
+        payload["chat_template_kwargs"] = dict(sampling["chat_template_kwargs"])
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
 

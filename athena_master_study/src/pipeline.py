@@ -634,16 +634,17 @@ def print_hygiene_breakdown(label: str, records: list[dict[str, Any]], hygiene_k
 
 def format_benchmark_table(summary_stats: dict[str, dict[str, Any]]) -> str:
     """Render clean plain-text comparison table for Kaggle stdout."""
-    header = "model | aggregate_tok_s | amortized_sec_per_design | est_designs_per_12h | clean_hygiene_rate | avg_html_tokens"
+    header = "model | agg_tok_s | amortized_sec/design | T1_complete% | T1_clean% | T2_complete% | T2_clean%"
     sep = "-" * len(header)
     lines = [header, sep]
     for mk, st in summary_stats.items():
         lines.append(
             f"{mk} | {st.get('aggregate_tok_s', 0.0):.1f} | "
             f"{st.get('avg_sec_per_design', 0.0):.2f}s | "
-            f"{st.get('est_designs_per_12h', 0)} | "
-            f"{st.get('clean_hygiene_rate', '0.0%')} | "
-            f"{st.get('avg_html_tokens', 0)}"
+            f"{st.get('t1_complete_pct', '0.0%')} | "
+            f"{st.get('t1_clean_pct', '0.0%')} | "
+            f"{st.get('t2_complete_pct', 'n/a')} | "
+            f"{st.get('t2_clean_pct', 'n/a')}"
         )
     return "\n".join(lines)
 
@@ -745,6 +746,42 @@ def run_batch_for_model(
                 "issues": parsed1.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML from Turn 1."}],
             }
         _log_turn(1, res1, parsed1.html, t1_render_ok, v1_png)
+
+        # Auto-retry Turn 1 ONCE at presence_penalty=1.4 on H1_INCOMPLETE / H1_TAILWIND_LEAK
+        t1_codes = {i.get("code") for i in (hyg1.get("issues") or [])}
+        if t1_codes & {"H1_INCOMPLETE", "H1_TAILWIND_LEAK"}:
+            retry_sampling = dict(t1_sampling)
+            retry_sampling["presence_penalty"] = 1.4
+            log(f"[{model_key}] Turn-1 retry once for {item.ref_id} (codes={sorted(t1_codes)}, presence_penalty=1.4)")
+            res1_r = chat_fn(
+                base_url=urls[0],
+                messages=next(m for it, _, m in t1_jobs if it.ref_id == item.ref_id),
+                sampling=retry_sampling,
+                timeout_s=request_timeout_s,
+            )
+            _save_raw_response(workdir, model_key, item.ref_id, 1, res1_r)
+            parsed1_r = parse_master_study_response(res1_r.content, reasoning_content=res1_r.reasoning_content, require_plan=True)
+            cw_r, ch_r = extract_plan_canvas(parsed1_r.design_plan, item.target_w, item.target_h)
+            t1_ok_r = False
+            if parsed1_r.html:
+                ver1_r = renderer.render_and_verify(
+                    parsed1_r.html, cw_r, ch_r, v1_png, v1_ov, finish_reason=res1_r.finish_reason
+                )
+                hyg1_r = ver1_r.to_dict()
+                hyg1_r["issues"] = parsed1_r.static_issues + ver1_r.issues
+                t1_ok_r = bool(ver1_r.ok and v1_png.exists() and v1_png.stat().st_size > 1024)
+            else:
+                hyg1_r = {
+                    "ok": False,
+                    "passed": False,
+                    "token_count": 0,
+                    "issues": parsed1_r.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML on retry."}],
+                }
+            _log_turn(1, res1_r, parsed1_r.html, t1_ok_r, v1_png)
+            if (t1_ok_r and not t1_render_ok) or len(hyg1_r["issues"]) <= len(hyg1["issues"]):
+                res1, parsed1, canvas_w, canvas_h, t1_render_ok, hyg1 = (
+                    res1_r, parsed1_r, cw_r, ch_r, t1_ok_r, hyg1_r
+                )
 
         st = {
             "item": item,
@@ -898,6 +935,7 @@ def run_batch_for_model(
             "html_v2": parsed2.html if parsed2 else "",
             "html_v1_truncated": parsed1.truncated,
             "html_v2_truncated": parsed2.truncated if parsed2 else False,
+            "leaked_cdn": bool(parsed1.leaked_cdn or (parsed2.leaked_cdn if parsed2 else False)),
             "critique_v1": parsed2.critique if parsed2 else "",
             "thinking_v1": parsed1.thinking[:4000],
             "finish_reason_v1": res1.finish_reason,
@@ -1070,12 +1108,32 @@ def run_master_study_pipeline(
                 agg_tok_s = round(total_comp_toks / total_wall, 2) if total_wall > 0 else 0.0
                 est_12h = int((12 * 3600) / avg_sec) if avg_sec > 0 else 0
                 clean_v1 = sum(1 for r in model_recs if not (r.get("hygiene_v1") or {}).get("issues"))
+                complete_v1 = sum(
+                    1
+                    for r in model_recs
+                    if r.get("html_v1")
+                    and r.get("v1_png")
+                    and not any(i.get("code") == "H1_INCOMPLETE" for i in ((r.get("hygiene_v1") or {}).get("issues") or []))
+                )
+                t2_recs = [r for r in model_recs if r.get("finish_reason_v2")]
+                complete_v2 = sum(
+                    1
+                    for r in t2_recs
+                    if r.get("html_v2")
+                    and r.get("v2_png")
+                    and not any(i.get("code") == "H1_INCOMPLETE" for i in ((r.get("hygiene_v2") or {}).get("issues") or []))
+                )
+                clean_v2_only = sum(1 for r in t2_recs if not (r.get("hygiene_v2") or {}).get("issues"))
                 clean_ok = sum(1 for r in model_recs if r.get("status") == "OK")
-                clean_rate = f"{(100.0 * clean_v1 / len(model_recs)):.1f}%" if model_recs else "0.0%"
+                n_tot = max(1, len(model_recs))
+                t1_complete_pct = f"{(100.0 * complete_v1 / n_tot):.1f}%"
+                t1_clean_pct = f"{(100.0 * clean_v1 / n_tot):.1f}%"
+                t2_complete_pct = f"{(100.0 * complete_v2 / len(t2_recs)):.1f}%" if t2_recs else "n/a"
+                t2_clean_pct = f"{(100.0 * clean_v2_only / len(t2_recs)):.1f}%" if t2_recs else "n/a"
                 avg_html_tok = int(
                     round(
                         sum(int(r.get("token_count_v2") or r.get("token_count_v1") or 0) for r in model_recs)
-                        / max(1, len(model_recs))
+                        / n_tot
                     )
                 )
                 summary_stats[mk] = {
@@ -1085,9 +1143,13 @@ def run_master_study_pipeline(
                     "aggregate_tok_s": agg_tok_s,
                     "avg_sec_per_design": avg_sec,
                     "est_designs_per_12h": est_12h,
+                    "t1_complete_pct": t1_complete_pct,
+                    "t1_clean_pct": t1_clean_pct,
+                    "t2_complete_pct": t2_complete_pct,
+                    "t2_clean_pct": t2_clean_pct,
                     "clean_v1_count": clean_v1,
                     "clean_v2_count": clean_ok,
-                    "clean_hygiene_rate": clean_rate,
+                    "clean_hygiene_rate": t1_clean_pct,
                     "avg_html_tokens": avg_html_tok,
                     "repo_id": srv.repo_id,
                     "model_file": srv.model_file,

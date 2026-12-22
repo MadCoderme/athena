@@ -34,6 +34,7 @@ tokenizer_id: "Qwen/Qwen3-VL-2B-Instruct"
 
 # DOM Hygiene Verifier Rules (Playwright Chromium Range.getClientRects())
 hygiene:
+  H1_min_png_bytes: 15360
   H2_min_pixel_stddev: 2.0
   H2_max_single_color_fraction: 0.985
   H4_clip_tolerance_px: 4.0

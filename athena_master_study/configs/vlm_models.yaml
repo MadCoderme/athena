@@ -126,12 +126,13 @@ models:
     fallback_repos: []
     replica_mode: "dual_t4"
     parallel_per_gpu: 4
-    ctx_size: 16384
+    ctx_size: 20480
     batch_size: 1024
     ubatch_size: 512
     cache_type_k: "q8_0"
     cache_type_v: "q8_0"
     reasoning_mode: "off"
+    enable_thinking: false
     quant_preferences:
       - "Q4_K_XL"
       - "UD-Q4_K_XL"
@@ -143,21 +144,27 @@ models:
       - "F16"
       - "Q8_0"
       - "mmproj"
-    approx_vram_gb: "~7-9 GB per T4 (2x independent replicas)"
+    approx_vram_gb: "~8-10 GB per T4 (2x independent replicas)"
     license: "Apache-2.0"
     notes: "Dense 9B — 1 full replica per T4, 8 concurrent slots total (4 on :8080 + 4 on :8081)."
     turn1_sampling:
-      temperature: 0.35
-      top_p: 0.95
-      top_k: 40
-      repeat_penalty: 1.05
-      max_tokens: 2400
+      temperature: 0.65
+      top_p: 0.8
+      top_k: 20
+      presence_penalty: 1.2
+      repeat_penalty: 1.0
+      max_tokens: 4096
+      chat_template_kwargs:
+        enable_thinking: false
     turn2_sampling:
-      temperature: 0.25
-      top_p: 0.95
-      top_k: 40
-      repeat_penalty: 1.05
-      max_tokens: 3200
+      temperature: 0.45
+      top_p: 0.8
+      top_k: 20
+      presence_penalty: 1.2
+      repeat_penalty: 1.0
+      max_tokens: 5120
+      chat_template_kwargs:
+        enable_thinking: false
 
   qwen3vl_8b:
     display_name: "Qwen 3 VL 8B Instruct (Dense — Dual T4 Replica)"
@@ -166,12 +173,13 @@ models:
       - "Qwen/Qwen3-VL-8B-Instruct-GGUF"
     replica_mode: "dual_t4"
     parallel_per_gpu: 4
-    ctx_size: 16384
+    ctx_size: 20480
     batch_size: 1024
     ubatch_size: 512
     cache_type_k: "q8_0"
     cache_type_v: "q8_0"
     reasoning_mode: "off"
+    enable_thinking: false
     quant_preferences:
       - "Q4_K_M"
       - "UD-Q4_K_XL"
@@ -182,18 +190,24 @@ models:
       - "F16"
       - "Q8_0"
       - "mmproj"
-    approx_vram_gb: "~6-8 GB per T4 (2x independent replicas)"
+    approx_vram_gb: "~7-9 GB per T4 (2x independent replicas)"
     license: "Apache-2.0"
     notes: "Dense 8B vision-language model — 1 full replica per T4, 8 concurrent slots total."
     turn1_sampling:
-      temperature: 0.35
-      top_p: 0.95
-      top_k: 40
-      repeat_penalty: 1.05
-      max_tokens: 2400
+      temperature: 0.65
+      top_p: 0.8
+      top_k: 20
+      presence_penalty: 1.2
+      repeat_penalty: 1.0
+      max_tokens: 4096
+      chat_template_kwargs:
+        enable_thinking: false
     turn2_sampling:
-      temperature: 0.25
-      top_p: 0.95
-      top_k: 40
-      repeat_penalty: 1.05
-      max_tokens: 3200
+      temperature: 0.45
+      top_p: 0.8
+      top_k: 20
+      presence_penalty: 1.2
+      repeat_penalty: 1.0
+      max_tokens: 5120
+      chat_template_kwargs:
+        enable_thinking: false

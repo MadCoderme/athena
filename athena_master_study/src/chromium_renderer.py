@@ -439,6 +439,18 @@ class ChromiumRenderer:
         if console_errors:
             issues.append({"code": "H1_PARSE", "message": f"Console/page errors: {'; '.join(console_errors[:3])}"})
 
+        # Optional minimum PNG size check (production study_config sets H1_min_png_bytes: 15360)
+        min_png_bytes = int(self.hygiene_cfg.get("H1_min_png_bytes", 0))
+        if min_png_bytes > 0 and out_png_path.exists():
+            actual_bytes = out_png_path.stat().st_size
+            if actual_bytes < min_png_bytes:
+                issues.append(
+                    {
+                        "code": "H1_INCOMPLETE",
+                        "message": f"Rendered PNG too small ({actual_bytes} < {min_png_bytes} bytes).",
+                    }
+                )
+
         # Hard H1_INCOMPLETE DOM checks (catches empty solid-color background rectangles!)
         body_text_len = int(dom_data.get("body_inner_text_len") or 0)
         vis_els = int(dom_data.get("visible_area_els") or 0)
