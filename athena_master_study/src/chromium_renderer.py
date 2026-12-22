@@ -391,9 +391,17 @@ class ChromiumRenderer:
             )
             page.screenshot(path=str(out_png_path), full_page=False, timeout=15000)
             dom_data = page.evaluate(_JS_COLLECT_TEXT_RUNS)
+            # Verify PNG actually landed on disk, > 1024 bytes, and is PIL-readable
+            if not out_png_path.exists():
+                raise RuntimeError(f"Playwright screenshot missing at {out_png_path}")
+            fsize = out_png_path.stat().st_size
+            if fsize <= 1024:
+                raise RuntimeError(f"Playwright screenshot too small ({fsize} bytes <= 1024) at {out_png_path}")
+            with Image.open(out_png_path) as check_im:
+                check_im.verify()
         except Exception as exc:
             context.close()
-            issues.append({"code": "H1_PARSE", "message": f"Chromium render failed: {exc}"})
+            issues.append({"code": "RENDER_FAIL", "message": f"Chromium render failed: {exc}"})
             return RenderVerifyResult(
                 ok=False,
                 width=width,

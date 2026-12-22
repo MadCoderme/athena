@@ -7,11 +7,16 @@ server:
   host: "127.0.0.1"
   port: 8080
   context_size: 16384
+  batch_size: 2048
+  ubatch_size: 2048
   n_gpu_layers: 99
   split_mode: "layer"
   tensor_split: "1,1"
-  cache_type_k: "q8_0"
-  cache_type_v: "q8_0"
+  cache_type_k: "f16"
+  cache_type_v: "f16"
+  reasoning_budget: 512
+  image_min_tokens: 280
+  image_max_tokens: 512
   parallel: 1
   health_timeout_s: 240
   request_timeout_s: 300
@@ -31,10 +36,10 @@ models:
       - "UD-Q4_K_XL"
       - "Q4_K_S"
     mmproj_preferences:
-      - "mmproj"
+      - "mmproj-F16"
       - "F16"
       - "Q8_0"
-      - "BF16"
+      - "mmproj"
     approx_vram_gb: "18-20 GB / 32 GB"
     license: "Apache-2.0"
     notes: "MoE 25.2B / 3.8B active — blazing fast on 2x T4, strong coding + UI vision."
@@ -42,12 +47,12 @@ models:
       temperature: 1.0
       top_p: 0.95
       top_k: 64
-      max_tokens: 4096
+      max_tokens: 3200
     turn2_sampling:
       temperature: 0.6
       top_p: 0.95
       top_k: 64
-      max_tokens: 4608
+      max_tokens: 3200
 
   qwen38_27b:
     display_name: "Qwen 3.8 27B (Dense Coder Alt)"
@@ -60,9 +65,9 @@ models:
       - "Q4_0"
     mmproj_preferences:
       - "mmproj-F16"
-      - "mmproj"
       - "F16"
-      - "BF16"
+      - "Q8_0"
+      - "mmproj"
     approx_vram_gb: "21-24 GB / 32 GB"
     license: "Apache-2.0"
     notes: "Hybrid GDN + Attn dense 27B, strong HTML/CSS/SVG + thinking."
@@ -70,12 +75,12 @@ models:
       temperature: 0.7
       top_p: 0.9
       top_k: 20
-      max_tokens: 4096
+      max_tokens: 3200
     turn2_sampling:
       temperature: 0.4
       top_p: 0.9
       top_k: 20
-      max_tokens: 4608
+      max_tokens: 3200
 
   gemma4_31b:
     display_name: "Gemma 4 31B IT (Max Dense Quality)"
@@ -88,10 +93,10 @@ models:
       - "Q4_K_S"
       - "Q4_0"
     mmproj_preferences:
-      - "mmproj"
+      - "mmproj-F16"
       - "F16"
       - "Q8_0"
-      - "BF16"
+      - "mmproj"
     approx_vram_gb: "22-26 GB / 32 GB"
     license: "Apache-2.0"
     notes: "Highest dense open quality; slower tok/s on T4 — best for final Gold polish or bake-off."
@@ -99,9 +104,9 @@ models:
       temperature: 1.0
       top_p: 0.95
       top_k: 64
-      max_tokens: 4096
+      max_tokens: 3200
     turn2_sampling:
       temperature: 0.6
       top_p: 0.95
       top_k: 64
-      max_tokens: 4608
+      max_tokens: 3200

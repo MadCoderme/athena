@@ -309,6 +309,61 @@ def detect_and_expand_multi_designs(
     return expanded
 
 
+def _save_raw_response(
+    workdir: Path,
+    model_key: str,
+    ref_id: str,
+    turn: int,
+    res: ChatResult,
+) -> Path:
+    raw_path = workdir / "raw_responses" / model_key / f"{ref_id}_t{turn}.json"
+    payload = {
+        "model_key": model_key,
+        "ref_id": ref_id,
+        "turn": turn,
+        "finish_reason": res.finish_reason,
+        "elapsed_s": res.elapsed_s,
+        "usage": {
+            "prompt_tokens": res.prompt_tokens,
+            "completion_tokens": res.completion_tokens,
+            "reasoning_tokens": res.reasoning_tokens,
+        },
+        "timings": {
+            "prefill_tok_s": res.prefill_tok_s,
+            "decode_tok_s": res.decode_tok_s,
+        },
+        "content": res.content,
+        "reasoning_content": res.reasoning_content,
+        "raw_api_json": res.raw_response,
+    }
+    atomic_write_json(raw_path, payload)
+    return raw_path
+
+
+def _log_turn(
+    turn: int,
+    res: ChatResult,
+    html_chars: int,
+    render_ok: bool,
+    png_path: Optional[Path] = None,
+) -> None:
+    log(
+        f"[turn {turn}] finish_reason={res.finish_reason or 'unknown'} "
+        f"prompt_tok={res.prompt_tokens} completion_tok={res.completion_tokens} "
+        f"reasoning_tok={res.reasoning_tokens} html_chars={html_chars} "
+        f"render_ok={render_ok} elapsed={res.elapsed_s:.2f}s"
+    )
+    if render_ok and png_path is not None and png_path.exists():
+        log(f"[turn {turn}] saved PNG: {png_path.resolve()} ({png_path.stat().st_size} bytes)")
+
+
+def _append_result_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
 def run_single_design(
     item: RefImageItem,
     model_key: str,
@@ -345,21 +400,26 @@ def run_single_design(
         sampling=model_cfg.get("turn1_sampling") or {},
         timeout_s=request_timeout_s,
     )
+    # Save RAW API response BEFORE calling parse_output.py (zero silent drops!)
+    _save_raw_response(workdir, model_key, item.ref_id, 1, res1)
     parsed1 = parse_master_study_response(res1.content, reasoning_content=res1.reasoning_content, require_plan=True)
 
     v1_png = renders_dir / "v1.png"
     v1_ov = renders_dir / "v1_overlay.png"
+    t1_render_ok = False
     if parsed1.html:
         ver1 = renderer.render_and_verify(parsed1.html, item.target_w, item.target_h, v1_png, v1_ov)
         hyg1 = ver1.to_dict()
         hyg1["issues"] = parsed1.static_issues + ver1.issues
+        t1_render_ok = bool(ver1.ok and v1_png.exists() and v1_png.stat().st_size > 1024)
     else:
         hyg1 = {
             "ok": False,
             "passed": False,
             "token_count": 0,
-            "issues": parsed1.static_issues or [{"code": "H1_PARSE", "message": "Empty HTML from Turn 1."}],
+            "issues": parsed1.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML from Turn 1."}],
         }
+    _log_turn(1, res1, len(parsed1.html), t1_render_ok, v1_png)
 
     # --- Turn 2 (Always run for Master Studies when max_turns >= 2) ---
     critique_v1 = ""
@@ -370,6 +430,8 @@ def run_single_design(
     v2_ov = renders_dir / "v2_overlay.png"
     hyg2: dict[str, Any] = {}
     res2: Optional[ChatResult] = None
+    t2_render_ok = False
+    parsed2_truncated = False
 
     if max_turns >= 2:
         p2_text = build_turn2_critique_prompt(
@@ -382,7 +444,7 @@ def run_single_design(
         p2_content: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{ref_b64}"}},
         ]
-        if v1_png.exists():
+        if v1_png.exists() and v1_png.stat().st_size > 1024:
             v1_b64 = encode_image_resized_png_b64(v1_png, max_side=vlm_max_side)
             p2_content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{v1_b64}"}})
         p2_content.append({"type": "text", "text": p2_text})
@@ -393,7 +455,9 @@ def run_single_design(
             sampling=model_cfg.get("turn2_sampling") or {},
             timeout_s=request_timeout_s,
         )
+        _save_raw_response(workdir, model_key, item.ref_id, 2, res2)
         parsed2 = parse_master_study_response(res2.content, reasoning_content=res2.reasoning_content, require_plan=False)
+        parsed2_truncated = parsed2.truncated
         critique_v1 = parsed2.critique
         design_plan_v2_raw = parsed2.design_plan_raw
         design_plan_v2 = parsed2.design_plan
@@ -402,13 +466,15 @@ def run_single_design(
             ver2 = renderer.render_and_verify(html_v2, item.target_w, item.target_h, v2_png, v2_ov)
             hyg2 = ver2.to_dict()
             hyg2["issues"] = parsed2.static_issues + ver2.issues
+            t2_render_ok = bool(ver2.ok and v2_png.exists() and v2_png.stat().st_size > 1024)
         else:
             hyg2 = {
                 "ok": False,
                 "passed": False,
                 "token_count": 0,
-                "issues": parsed2.static_issues or [{"code": "H1_PARSE", "message": "Empty HTML from Turn 2."}],
+                "issues": parsed2.static_issues or [{"code": "PARSE_FAIL", "message": "Empty HTML from Turn 2."}],
             }
+        _log_turn(2, res2, len(html_v2), t2_render_ok, v2_png)
 
         # Optional Turn 3 ONLY if hard H1/H4/H5/H6 defect remains
         hard_codes = {"H1_PARSE", "H4_TEXT_CLIP", "H5_TEXT_COLLIDE", "H6_CONTRAST"}
@@ -424,7 +490,7 @@ def run_single_design(
             p3_content: list[dict[str, Any]] = [
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{ref_b64}"}},
             ]
-            if v2_png.exists():
+            if v2_png.exists() and v2_png.stat().st_size > 1024:
                 v2_b64 = encode_image_resized_png_b64(v2_png, max_side=vlm_max_side)
                 p3_content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{v2_b64}"}})
             p3_content.append({"type": "text", "text": p3_text})
@@ -434,22 +500,42 @@ def run_single_design(
                 sampling=model_cfg.get("turn2_sampling") or {},
                 timeout_s=request_timeout_s,
             )
+            _save_raw_response(workdir, model_key, item.ref_id, 3, res3)
             parsed3 = parse_master_study_response(res3.content, reasoning_content=res3.reasoning_content, require_plan=False)
+            t3_render_ok = False
             if parsed3.html:
                 ver3 = renderer.render_and_verify(parsed3.html, item.target_w, item.target_h, v2_png, v2_ov)
                 h3 = ver3.to_dict()
                 h3["issues"] = parsed3.static_issues + ver3.issues
+                t3_render_ok = bool(ver3.ok and v2_png.exists() and v2_png.stat().st_size > 1024)
                 if len(h3["issues"]) <= len(hyg2.get("issues") or []):
                     html_v2 = parsed3.html
                     design_plan_v2_raw = parsed3.design_plan_raw or design_plan_v2_raw
                     design_plan_v2 = parsed3.design_plan or design_plan_v2
                     hyg2 = h3
+                    t2_render_ok = t3_render_ok
+            _log_turn(3, res3, len(parsed3.html), t3_render_ok, v2_png)
+
+    # Explicit record status — NEVER silently mask empty/failed cards as OK
+    final_html = html_v2 if max_turns >= 2 else parsed1.html
+    final_render_ok = t2_render_ok if max_turns >= 2 else t1_render_ok
+    final_hyg = hyg2 if max_turns >= 2 else hyg1
+    status = "OK"
+    error_reason = ""
+    if not final_html:
+        status = "PARSE_FAIL"
+        error_reason = "; ".join(i.get("message", "") for i in (final_hyg.get("issues") or []))[:260] or "No HTML extracted"
+    elif not final_render_ok:
+        status = "RENDER_FAIL"
+        error_reason = "; ".join(i.get("message", "") for i in (final_hyg.get("issues") or []))[:260] or "Playwright render failed"
 
     elapsed = round(time.monotonic() - t0, 2)
     record: dict[str, Any] = {
         "ref_id": item.ref_id,
         "ref_path": str(item.path),
         "model_key": model_key,
+        "status": status,
+        "error_reason": error_reason,
         "target_size": [item.target_w, item.target_h],
         "orig_size": [item.orig_w, item.orig_h],
         "meta": item.meta,
@@ -459,16 +545,30 @@ def run_single_design(
         "design_plan_v2": design_plan_v2,
         "html_v1": parsed1.html,
         "html_v2": html_v2,
+        "html_v1_truncated": parsed1.truncated,
+        "html_v2_truncated": parsed2_truncated,
         "critique_v1": critique_v1,
         "thinking_v1": parsed1.thinking[:4000],
+        "finish_reason_v1": res1.finish_reason,
+        "finish_reason_v2": res2.finish_reason if res2 else "",
+        "usage_v1": {
+            "prompt_tokens": res1.prompt_tokens,
+            "completion_tokens": res1.completion_tokens,
+            "reasoning_tokens": res1.reasoning_tokens,
+        },
+        "usage_v2": {
+            "prompt_tokens": res2.prompt_tokens if res2 else 0,
+            "completion_tokens": res2.completion_tokens if res2 else 0,
+            "reasoning_tokens": res2.reasoning_tokens if res2 else 0,
+        },
         "hygiene_v1": hyg1,
         "hygiene_v2": hyg2,
         "token_count_v1": int(hyg1.get("token_count", 0)),
         "token_count_v2": int(hyg2.get("token_count", 0)),
-        "v1_png": str(v1_png) if v1_png.exists() else "",
-        "v1_overlay": str(v1_ov) if v1_ov.exists() else "",
-        "v2_png": str(v2_png) if v2_png.exists() else "",
-        "v2_overlay": str(v2_ov) if v2_ov.exists() else "",
+        "v1_png": str(v1_png.resolve()) if v1_png.exists() and v1_png.stat().st_size > 1024 else "",
+        "v1_overlay": str(v1_ov.resolve()) if v1_ov.exists() else "",
+        "v2_png": str(v2_png.resolve()) if v2_png.exists() and v2_png.stat().st_size > 1024 else "",
+        "v2_overlay": str(v2_ov.resolve()) if v2_ov.exists() else "",
         "gen_time_s": elapsed,
         "parent_ref_id": str(item.meta.get("parent_ref_id") or item.ref_id),
         "crop_bbox_norm": item.meta.get("crop_bbox_norm"),
@@ -581,6 +681,7 @@ def run_master_study_pipeline(
                         max_turns=max_turns,
                         request_timeout_s=int(server_cfg.get("request_timeout_s", 300)),
                     )
+                    _append_result_jsonl(workdir / "runs" / mk / "results.jsonl", rec)
                     model_recs.append(rec)
                     shard_buf.append(rec)
                     bundle_buf.extend(b_files)

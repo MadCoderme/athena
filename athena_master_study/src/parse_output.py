@@ -31,9 +31,12 @@ _TAILWIND_CLASS_PATTERNS = [
 _TW_RE = re.compile("|".join(_TAILWIND_CLASS_PATTERNS))
 _CLASS_ATTR_RE = re.compile(r'class\s*=\s*["\']([^"\']+)["\']', flags=re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>([\s\S]*?)</think>", flags=re.IGNORECASE)
+_GEMMA_CHANNEL_RE = re.compile(r"<\|channel>thought([\s\S]*?)<channel\|>", flags=re.IGNORECASE)
+_UNCLOSED_GEMMA_CHANNEL_RE = re.compile(r"<\|channel>thought[\s\S]*$", flags=re.IGNORECASE)
 _PLAN_RE = re.compile(r"<design_plan>([\s\S]*?)</design_plan>", flags=re.IGNORECASE)
 _CRITIQUE_RE = re.compile(r"<critique>([\s\S]*?)</critique>", flags=re.IGNORECASE)
 _HTML_FENCE_RE = re.compile(r"```(?:html|htm)?\s*\n([\s\S]*?)```", flags=re.IGNORECASE)
+_UNCLOSED_HTML_FENCE_RE = re.compile(r"```(?:html|htm)?\s*\n([\s\S]+)$", flags=re.IGNORECASE)
 _EXT_URL_RE = re.compile(r"""(?:src|href|url\s*\()\s*(?:=\s*)?["']?\s*(https?://[^"')\s>]+)""", flags=re.IGNORECASE)
 _DATA_IMG_RE = re.compile(r"data:image/", flags=re.IGNORECASE)
 _SCRIPT_RE = re.compile(r"<script\b", flags=re.IGNORECASE)
@@ -49,6 +52,7 @@ class ParsedMasterStudy:
     design_plan: dict[str, Any] = field(default_factory=dict)
     critique: str = ""
     html: str = ""
+    truncated: bool = False
     static_issues: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -57,15 +61,27 @@ class ParsedMasterStudy:
 
 
 def strip_thinking(text: str, reasoning_content: str = "") -> tuple[str, str]:
-    """Extract `<think>...</think>` blocks and combine with `reasoning_content` field."""
+    """Extract `<|channel>thought...<channel|>` and `<think>...</think>` blocks plus `reasoning_content`."""
     thoughts: list[str] = []
     if reasoning_content and reasoning_content.strip():
         thoughts.append(reasoning_content.strip())
-    for m in _THINK_RE.finditer(text or ""):
+    work = text or ""
+    for m in _GEMMA_CHANNEL_RE.finditer(work):
         inner = m.group(1).strip()
         if inner:
             thoughts.append(inner)
-    cleaned = _THINK_RE.sub("", text or "").strip()
+    work = _GEMMA_CHANNEL_RE.sub("", work)
+    # Handle an unclosed Gemma thought channel at the end (e.g. truncated mid-thought)
+    if "<|channel>thought" in work.lower():
+        m_un = _UNCLOSED_GEMMA_CHANNEL_RE.search(work)
+        if m_un:
+            thoughts.append(m_un.group(0).strip())
+            work = _UNCLOSED_GEMMA_CHANNEL_RE.sub("", work)
+    for m in _THINK_RE.finditer(work):
+        inner = m.group(1).strip()
+        if inner:
+            thoughts.append(inner)
+    cleaned = _THINK_RE.sub("", work).strip()
     return cleaned, "\n\n".join(thoughts)
 
 
@@ -84,24 +100,43 @@ def _extract_design_plan(text: str) -> tuple[str, dict[str, Any]]:
         return raw, {}
 
 
-def _extract_html(text: str) -> str:
-    # Prefer fenced ```html block containing <!DOCTYPE html> or <html
+def _extract_html_with_meta(text: str) -> tuple[str, bool]:
+    """Extract HTML in strict fallback order.
+
+    Returns `(html, truncated)`.
+      (a) Complete fenced ```html ... ``` block
+      (b) Unclosed ```html ... block if truncated (NEVER silently returns "")
+      (c) Direct <!DOCTYPE html> ... </html> or <html ...> ... </html>
+    """
+    # (a) Complete fenced ```html block containing <!DOCTYPE html> or <html
     fenced = _HTML_FENCE_RE.findall(text)
     for block in fenced:
         s = block.strip()
         low = s.lower()
         if "<!doctype html" in low or "<html" in low:
-            return s
-    # Fallback: raw <!DOCTYPE html> ... </html> or <html ... </html>
-    m = re.search(r"(<!DOCTYPE\s+html[\s\S]*?</html>|<html[\s\S]*?</html>)", text, flags=re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-    # Last resort: fenced block containing <div or <style
+            return s, False
     for block in fenced:
         s = block.strip()
         if "<style" in s.lower() and ("<div" in s.lower() or "<main" in s.lower() or "<section" in s.lower()):
-            return s
-    return ""
+            return s, False
+
+    # (b) Unclosed fenced ```html block (truncated mid-output)
+    m_open = _UNCLOSED_HTML_FENCE_RE.search(text)
+    if m_open:
+        tail = m_open.group(1).strip()
+        low = tail.lower()
+        if any(tok in low for tok in ["<!doctype html", "<html", "<style", "<body", "<main"]):
+            return tail, True
+
+    # (c) Direct <!DOCTYPE html> ... </html> or <html ...> ... </html> anywhere in content
+    m = re.search(r"(<!DOCTYPE\s+html[\s\S]*?</html>|<html[\s\S]*?</html>)", text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).strip(), False
+    m_unclosed = re.search(r"(<!DOCTYPE\s+html[\s\S]+|<html[\s\S]+)", text, flags=re.IGNORECASE)
+    if m_unclosed:
+        return m_unclosed.group(1).strip(), True
+
+    return "", False
 
 
 def check_static_offline_rules(html: str, require_plan: bool = True, design_plan_raw: str = "") -> list[dict[str, str]]:
@@ -165,14 +200,17 @@ def parse_master_study_response(
     plan_raw, plan_dict = _extract_design_plan(cleaned)
     crit_m = _CRITIQUE_RE.search(cleaned)
     critique = crit_m.group(1).strip() if crit_m else ""
-    html = _extract_html(cleaned)
+    html, truncated = _extract_html_with_meta(cleaned)
     issues = check_static_offline_rules(html, require_plan=require_plan, design_plan_raw=plan_raw)
+    if truncated:
+        issues.append({"code": "H1_PARSE", "message": "HTML output appears truncated (unclosed fence or missing </html>)."})
     return ParsedMasterStudy(
         thinking=thinking,
         design_plan_raw=plan_raw,
         design_plan=plan_dict,
         critique=critique,
         html=html,
+        truncated=truncated,
         static_issues=issues,
     )
 

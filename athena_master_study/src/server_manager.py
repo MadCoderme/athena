@@ -97,19 +97,24 @@ def select_gguf_and_mmproj(
     if not mmprojs:
         raise FileNotFoundError(f"No mmproj .gguf files found in repo files: {repo_files[:15]}")
 
-    def _pick(candidates: list[str], prefs: list[str]) -> str:
+    def _pick(candidates: list[str], prefs: list[str], avoid: tuple[str, ...] = ()) -> str:
         # Prefer non-split single files first when possible
         singles = [c for c in candidates if "-00001-of-" not in c and "-00002-of-" not in c]
         pool = singles if singles else [c for c in candidates if "-00002-of-" not in c and "-00003-of-" not in c]
         if not pool:
             pool = candidates
+        if avoid:
+            non_avoid = [c for c in pool if not any(a.lower() in Path(c).name.lower() for a in avoid)]
+            if non_avoid:
+                pool = non_avoid
         for pref in prefs:
             matches = [c for c in pool if pref.lower() in Path(c).name.lower()]
             if matches:
                 return sorted(matches)[0]
         return sorted(pool)[0]
 
-    return _pick(model_ggufs, quant_prefs), _pick(mmprojs, mmproj_prefs)
+    # Prefer F16/Q8_0 mmproj over BF16 on Turing T4 (no BF16 Tensor Cores)
+    return _pick(model_ggufs, quant_prefs), _pick(mmprojs, mmproj_prefs, avoid=("bf16",))
 
 
 def resolve_repo_and_files(
@@ -276,9 +281,11 @@ def find_or_build_llama_server(
 class ChatResult:
     content: str
     reasoning_content: str = ""
+    finish_reason: str = ""
     elapsed_s: float = 0.0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
     prefill_tok_s: float = 0.0
     decode_tok_s: float = 0.0
     raw_response: dict[str, Any] = field(default_factory=dict)
@@ -315,19 +322,28 @@ def chat_completion(
             choices = data.get("choices") or []
             if not choices:
                 raise RuntimeError(f"Empty choices in llama-server response: {str(data)[:240]}")
-            msg = choices[0].get("message") or {}
+            choice0 = choices[0]
+            msg = choice0.get("message") or {}
+            finish_reason = str(choice0.get("finish_reason") or "")
             content = msg.get("content") or ""
             if isinstance(content, list):
                 content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
             reasoning = str(msg.get("reasoning_content") or "")
             usage = data.get("usage") or {}
             timings = data.get("timings") or {}
+            details = usage.get("completion_tokens_details") or {}
+            reasoning_tok = int(details.get("reasoning_tokens") or 0)
+            if reasoning_tok == 0 and reasoning:
+                # Approximate when llama-server omits completion_tokens_details.reasoning_tokens
+                reasoning_tok = max(1, len(reasoning) // 4)
             return ChatResult(
                 content=str(content),
                 reasoning_content=reasoning,
+                finish_reason=finish_reason,
                 elapsed_s=round(elapsed, 3),
                 prompt_tokens=int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0),
                 completion_tokens=int(usage.get("completion_tokens") or timings.get("predicted_n") or 0),
+                reasoning_tokens=reasoning_tok,
                 prefill_tok_s=round(float(timings.get("prompt_per_second") or 0.0), 2),
                 decode_tok_s=round(float(timings.get("predicted_per_second") or 0.0), 2),
                 raw_response=data,
@@ -458,13 +474,18 @@ class LlamaServerManager:
             "--port", str(self.port),
             "--jinja",
             "-c", str(int(self.server_cfg.get("context_size", 16384))),
+            "-b", str(int(self.server_cfg.get("batch_size", 2048))),
+            "-ub", str(int(self.server_cfg.get("ubatch_size", 2048))),
             "-ngl", str(int(self.server_cfg.get("n_gpu_layers", 99))),
             "--split-mode", str(self.server_cfg.get("split_mode", "layer")),
             "--tensor-split", str(self.server_cfg.get("tensor_split", "1,1")),
             "--no-mmap",
             "--parallel", str(int(self.server_cfg.get("parallel", 1))),
-            "--cache-type-k", str(self.server_cfg.get("cache_type_k", "q8_0")),
-            "--cache-type-v", str(self.server_cfg.get("cache_type_v", "q8_0")),
+            "--cache-type-k", str(self.server_cfg.get("cache_type_k", "f16")),
+            "--cache-type-v", str(self.server_cfg.get("cache_type_v", "f16")),
+            "--reasoning-budget", str(int(self.server_cfg.get("reasoning_budget", 512))),
+            "--image-min-tokens", str(int(self.server_cfg.get("image_min_tokens", 280))),
+            "--image-max-tokens", str(int(self.server_cfg.get("image_max_tokens", 512))),
         ]
         log(f"[llama-server] Launching {self.model_key}: {' '.join(cmd)}")
         self._proc = subprocess.Popen(

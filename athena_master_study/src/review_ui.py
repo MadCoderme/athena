@@ -45,6 +45,8 @@ def write_single_model_review_html(
             {
                 "ref_id": r["ref_id"],
                 "model_key": r.get("model_key", model_key),
+                "status": r.get("status", "OK"),
+                "error_reason": r.get("error_reason", ""),
                 "size": f"{r['target_size'][0]}x{r['target_size'][1]}",
                 "tok_v1": r.get("token_count_v1", 0),
                 "tok_v2": r.get("token_count_v2", 0),
@@ -124,14 +126,19 @@ function render() {{
     const d = decisions[it.ref_id] || '';
     const v1 = showOv && it.v1_ov_uri ? it.v1_ov_uri : it.v1_uri;
     const v2 = showOv && it.v2_ov_uri ? it.v2_ov_uri : it.v2_uri;
+    const imgOrMsg = (uri, label) => uri
+      ? `<img src="${{uri}}" />`
+      : `<div style="height:290px;background:#020617;border:1px dashed #ef4444;border-radius:4px;display:flex;align-items:center;justify-content:center;padding:12px;text-align:center;color:#fca5a5;font-size:12px;">${{label}}: ${{escapeHtml(it.status)}} ${{escapeHtml(it.error_reason || 'No render')}}</div>`;
+    const stColor = it.status === 'OK' ? 'background:#166534;color:#dcfce7;' : 'background:#7f1d1d;color:#fecaca;';
     return `<div class="card ${{d ? 'state-'+d : ''}}" onclick="focusIdx=${{i}}">
       <div class="trio">
-        <div class="pane"><span>Reference</span><img src="${{it.ref_uri}}" /></div>
-        <div class="pane"><span>Turn 1 (v1)</span><img src="${{v1}}" /></div>
-        <div class="pane"><span>Turn 2 (v2)</span><img src="${{v2}}" /></div>
+        <div class="pane"><span>Reference</span>${{imgOrMsg(it.ref_uri, 'Reference')}}</div>
+        <div class="pane"><span>Turn 1 (v1)</span>${{imgOrMsg(v1, 'v1')}}</div>
+        <div class="pane"><span>Turn 2 (v2)</span>${{imgOrMsg(v2, 'v2')}}</div>
       </div>
       <div class="meta">
         <div class="badges">
+          <span class="badge" style="${{stColor}}">${{escapeHtml(it.status)}}</span>
           <span class="badge">${{it.ref_id}}</span>
           <span class="badge">${{it.model_key}}</span>
           <span class="badge">${{it.size}}</span>
@@ -139,6 +146,7 @@ function render() {{
           <span class="badge">${{it.hyg}}</span>
           <span class="badge">${{it.sec}}s</span>
         </div>
+        ${{it.error_reason ? `<div class="sub" style="color:#fca5a5;">${{escapeHtml(it.error_reason)}}</div>` : ''}}
       </div>
       <div class="actions">
         <button class="${{d==='keep_v2'?'active':''}}" onclick="event.stopPropagation();setDec('${{it.ref_id}}','keep_v2')">A: Keep v2</button>
