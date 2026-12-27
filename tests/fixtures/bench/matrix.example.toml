@@ -1,0 +1,34 @@
+# Example hybrid vs single-model benchmark matrix.
+# Run with:
+#   athena bench --suite tests/fixtures/bench --matrix tests/fixtures/bench/matrix.example.toml
+
+[[configs]]
+name = "hybrid-scout-sonnet"
+
+[configs.workspace]
+backend = "git_worktree"
+max_task_cost_usd = 1.50
+baseline_model = "anthropic/claude-opus"
+
+[configs.models.scout]
+provider = "ollama"
+model = "qwen2.5-coder:3b"
+base_url = "http://localhost:11434/v1"
+
+[configs.models.coder]
+provider = "anthropic"
+model = "claude-sonnet-4-6"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[configs]]
+name = "baseline-opus"
+
+[configs.workspace]
+backend = "git_worktree"
+max_task_cost_usd = 2.50
+baseline_model = "anthropic/claude-opus"
+
+[configs.models.coder]
+provider = "anthropic"
+model = "claude-opus-4-8"
+api_key_env = "ANTHROPIC_API_KEY"

@@ -1,0 +1,451 @@
+pub mod ask_user;
+pub mod ast;
+pub mod bash;
+pub mod edit_file;
+pub mod git;
+pub mod list_dir;
+pub mod path_jail;
+pub mod read_blob;
+pub mod read_file;
+pub mod search;
+pub mod sensitive;
+pub mod write_file;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use athena_types::{CommandOutput, ProposedDiff, ToolDefinition};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::AsyncReadExt;
+
+pub use ask_user::AskUserTool;
+pub use ast::{
+    AstOutlineTool, AstRepoMapTool, ReadSymbolTool, SymbolEntry, build_repo_map, extract_outline,
+};
+pub use bash::BashTool;
+pub use edit_file::EditFileTool;
+pub use git::{GitDiffTool, GitStatusTool};
+pub use list_dir::{ListDirTool, build_workspace_snapshot};
+pub use path_jail::{display_rel_path, resolve_safe_path};
+pub use read_blob::{ReadBlobTool, validate_blob_id};
+pub use read_file::ReadFileTool;
+pub use search::SearchTool;
+pub use sensitive::{
+    DEFAULT_IGNORED_DIRS, is_ignored_dir_name, is_sensitive_path, sensitive_block_message,
+};
+pub use write_file::WriteFileTool;
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("path escapes workspace root: {0}")]
+    PathEscape(String),
+    #[error("invalid tool arguments: {0}")]
+    InvalidArgs(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("tool execution failed: {0}")]
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+    pub diffs: Vec<ProposedDiff>,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            diffs: Vec::new(),
+        }
+    }
+
+    pub fn ok_with_diff(content: impl Into<String>, diff: ProposedDiff) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            diffs: vec![diff],
+        }
+    }
+
+    pub fn err(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            diffs: Vec::new(),
+        }
+    }
+}
+
+/// Minimal runtime surface injected into tools so `athena-tools` never depends on `athena-core`.
+#[async_trait]
+pub trait ToolRuntime: Send + Sync {
+    fn root(&self) -> &Path;
+    fn resolve_safe_path(&self, rel: &str) -> Result<PathBuf, ToolError>;
+    async fn run_command(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<CommandOutput, ToolError>;
+}
+
+pub type FileHashMap = Arc<Mutex<HashMap<PathBuf, [u8; 32]>>>;
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub runtime: Arc<dyn ToolRuntime>,
+    pub blob_dir: Option<PathBuf>,
+    pub files_seen: FileHashMap,
+}
+
+impl ToolContext {
+    pub fn new(runtime: Arc<dyn ToolRuntime>) -> Self {
+        Self {
+            runtime,
+            blob_dir: None,
+            files_seen: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_blob_dir(mut self, blob_dir: impl Into<PathBuf>) -> Self {
+        self.blob_dir = Some(blob_dir.into());
+        self
+    }
+
+    pub fn with_files_seen(mut self, files_seen: FileHashMap) -> Self {
+        self.files_seen = files_seen;
+        self
+    }
+
+    /// Records the SHA-256 hash of a file read or written during this session.
+    pub fn record_file_hash(&self, abs_path: &Path, bytes: &[u8]) {
+        let key = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        let digest = sha256_bytes(bytes);
+        if let Ok(mut guard) = self.files_seen.lock() {
+            guard.insert(key, digest);
+        }
+    }
+
+    /// Returns `true` iff `abs_path` was previously read/written in this session AND
+    /// its on-disk content hash still matches `current_bytes`.
+    pub fn is_file_seen_unchanged(&self, abs_path: &Path, current_bytes: &[u8]) -> bool {
+        let key = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        let digest = sha256_bytes(current_bytes);
+        self.files_seen
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).copied())
+            .is_some_and(|seen| seen == digest)
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let out = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// RAII guard that kills an entire Unix process group if dropped before normal exit
+/// (covers both timeouts and `tokio::select!` cancellation).
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            Self { pid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Self {}
+        }
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(raw_pid) = self.pid.take() {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg("--")
+                .arg(format!("-{raw_pid}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    async fn terminate_group_gracefully(&mut self) {
+        #[cfg(unix)]
+        if let Some(raw_pid) = self.pid.take() {
+            let pgid = format!("-{raw_pid}");
+            let term = tokio::process::Command::new("kill")
+                .args(["-TERM", "--", &pgid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            if term.is_ok_and(|s| s.success()) {
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let alive = tokio::process::Command::new("kill")
+                        .args(["-0", "--", &pgid])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success());
+                    if !alive {
+                        return;
+                    }
+                }
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-KILL", "--", &pgid])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Default local runtime for standalone tool execution and tests.
+pub struct LocalToolRuntime {
+    root: PathBuf,
+}
+
+impl LocalToolRuntime {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, ToolError> {
+        let root = root.into().canonicalize()?;
+        Ok(Self { root })
+    }
+}
+
+#[async_trait]
+impl ToolRuntime for LocalToolRuntime {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn resolve_safe_path(&self, rel: &str) -> Result<PathBuf, ToolError> {
+        path_jail::resolve_safe_path(&self.root, rel)
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<CommandOutput, ToolError> {
+        let work_dir = match cwd {
+            Some(rel) => self.resolve_safe_path(rel)?,
+            None => self.root.clone(),
+        };
+        execute_shell_command(&self.root, &work_dir, cmd, timeout_secs).await
+    }
+}
+
+/// Executes a shell command in `work_dir` with normalized Python/Node PATH,
+/// isolated process group, and guaranteed timeout cleanup.
+pub async fn execute_shell_command(
+    workspace_root: &Path,
+    work_dir: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+) -> Result<CommandOutput, ToolError> {
+    let start = Instant::now();
+    let timeout_dur = Duration::from_secs(timeout_secs.clamp(1, 300));
+
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg(cmd);
+    command.current_dir(work_dir);
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    command.kill_on_drop(true);
+
+    // Normalize PATH with local .venv/bin, venv/bin, node_modules/.bin.
+    let mut path_prefixes: Vec<PathBuf> = Vec::new();
+    for candidate in [".venv/bin", "venv/bin", "node_modules/.bin"] {
+        let p = workspace_root.join(candidate);
+        if p.is_dir() {
+            path_prefixes.push(p);
+        }
+    }
+    if !path_prefixes.is_empty() {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut all_paths = path_prefixes;
+        all_paths.extend(std::env::split_paths(&existing));
+        if let Ok(joined) = std::env::join_paths(all_paths) {
+            command.env("PATH", joined);
+        }
+    }
+
+    // Preserve and normalize PYTHONPATH for Python projects.
+    let is_python_project = workspace_root.join("pyproject.toml").exists()
+        || workspace_root.join("pytest.ini").exists()
+        || workspace_root.join("setup.py").exists()
+        || workspace_root.join("requirements.txt").exists();
+    if is_python_project {
+        let existing = std::env::var("PYTHONPATH").unwrap_or_default();
+        let new_py = if existing.is_empty() {
+            workspace_root.display().to_string()
+        } else {
+            format!("{}:{existing}", workspace_root.display())
+        };
+        command.env("PYTHONPATH", new_py);
+    }
+
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn()?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let (exit_code, timed_out) = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(Ok(status)) => {
+            pg_guard.terminate_group_gracefully().await;
+            (status.code().unwrap_or(-1), false)
+        }
+        Ok(Err(e)) => {
+            pg_guard.kill_now();
+            return Err(ToolError::Io(e));
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (-1, true)
+        }
+    };
+
+    let stdout_bytes = tokio::time::timeout(Duration::from_secs(2), stdout_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr_bytes = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    Ok(CommandOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        timed_out,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+#[async_trait]
+pub trait ToolPlugin: Send + Sync {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn schema(&self) -> serde_json::Value;
+    fn is_read_only(&self) -> bool;
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError>;
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<String, Arc<dyn ToolPlugin>>,
+}
+
+impl ToolRegistry {
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::default();
+        reg.register(Arc::new(ListDirTool));
+        reg.register(Arc::new(SearchTool));
+        reg.register(Arc::new(ReadFileTool));
+        reg.register(Arc::new(ReadBlobTool));
+        reg.register(Arc::new(AskUserTool));
+        reg.register(Arc::new(WriteFileTool));
+        reg.register(Arc::new(EditFileTool));
+        reg.register(Arc::new(BashTool));
+        reg.register(Arc::new(GitStatusTool));
+        reg.register(Arc::new(GitDiffTool));
+        reg.register(Arc::new(AstOutlineTool));
+        reg.register(Arc::new(ReadSymbolTool));
+        reg.register(Arc::new(AstRepoMapTool));
+        reg
+    }
+
+    pub fn register(&mut self, tool: Arc<dyn ToolPlugin>) {
+        self.tools.insert(tool.name().to_string(), tool);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn ToolPlugin>> {
+        self.tools.get(name).cloned()
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .values()
+            .map(|t| ToolDefinition {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.schema(),
+            })
+            .collect()
+    }
+
+    pub fn read_only_definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .values()
+            .filter(|t| t.is_read_only())
+            .map(|t| ToolDefinition {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.schema(),
+            })
+            .collect()
+    }
+}

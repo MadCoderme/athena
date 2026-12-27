@@ -1,0 +1,85 @@
+# Athena reference configuration.
+# Precedence: CLI flags > ./athena.toml > ~/.config/athena/athena.toml > built-in defaults.
+# Never store plaintext API keys here; use api_key_env to reference an environment variable.
+
+[workspace]
+backend = "local"                        # "local" | "git_worktree"
+max_task_cost_usd = 1.50                 # Hard circuit-breaker enforced in code
+max_repair_cycles = 3                    # Halts unbounded retry loops
+max_steps_per_node = 30                  # Hard turn cap per graph node
+baseline_model = "anthropic/claude-opus" # Used to compute "% saved" in HUD
+
+[models.scout]                           # Fast repo localization, symbol search, context packing
+provider = "ollama"                      # "openai-compat" | "anthropic" | "gemini" | "ollama" | "openrouter" | "groq" | "<custom>"
+model = "qwen2.5-coder:3b"
+base_url = "http://localhost:11434/v1"
+# max_request_tokens = 6500              # Optional tight TPM cap (drives batch overflow budget)
+# extra_headers = { "X-Custom-Header" = "value" }
+
+[models.coder]                           # Primary multi-file synthesis & edits
+provider = "anthropic"
+model = "claude-sonnet-4-6"
+api_key_env = "ANTHROPIC_API_KEY"
+supports_vision = true
+# max_request_tokens = 6500              # Optional tight TPM cap (e.g. Groq on-demand tiers)
+
+[models.escalate]                        # Invoked ONLY when `coder` thrashes or hits high complexity
+provider = "anthropic"
+model = "claude-opus-4-8"
+api_key_env = "ANTHROPIC_API_KEY"
+supports_vision = true
+# max_request_tokens = 6500              # Optional tight TPM cap (e.g. Groq on-demand tiers)
+
+[models.verify]                          # Test failure triage, lint fixes, diff verification
+provider = "openai-compat"
+model = "gpt-5-mini"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[models.vision]                          # Optional: handles attached images/PDFs when coder lacks vision
+provider = "gemini"
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+supports_vision = true
+
+# [models.btw]                           # Optional: model for ephemeral /btw side-questions (defaults to coder)
+# provider = "anthropic"
+# model = "claude-haiku-4-5"
+# api_key_env = "ANTHROPIC_API_KEY"
+
+[context]
+prompt_cache_align = true                # Pin immutable system/tools/repo-map prefix + cache breakpoints
+rtk_log_minify = true                    # Strip ANSI, progress bars, passing noise, duplicate stack frames
+block_duplicate_calls = true             # Block identical repeated read/search tool calls in same node
+max_tool_output_chars = 12000            # Head/tail clip after minification
+max_inline_tool_chars = 4000             # Spill larger raw logs (bash/search/verifier) to .athena/sessions/<id>/blobs/
+max_inline_read_file_chars = 16000       # Larger inline budget for read_file & read_symbol source reads
+max_batch_tool_chars = 20000             # Combined cap across all tool results in one parallel batch
+compaction_threshold_pct = 75            # Trigger checkpoint compaction only at >= 75% context window
+compaction_max_tokens = 18000            # Absolute soft token cap for auto-compaction (0 disables)
+keep_recent_turns = 2                    # Preserve last N raw turns after checkpoint anchor
+
+[skills]
+auto_discover_project_rules = true       # Scan AGENTS.md, CLAUDE.md, GEMINI.md, .cursor/rules/*.mdc, etc.
+trusted_orgs = ["anthropics/skills", "openai/skills", "google/skills"]
+allow_community_registries = true        # Always marked [community] & security-scanned before approval
+allow_skill_scripts = "ask"              # "ask" (default, Tier-2 HITL) | "deny"
+
+[hitl]
+write_policy = "default"                 # "default" (auto on worktree, ask on local) | "auto" | "ask"
+
+[cli]
+show_thinking = false                    # Show model thinking tokens inline (or pass --show-thinking / -v)
+theme = "dark"                           # "dark" | "light" | "ansi"
+
+[verifiers]
+preset = "auto"                          # "auto" | "python" | "web-ts" | "rust" | "go" | "none"
+use_verify_llm_triage = false            # Route verifier errors directly to active coder by default
+# custom_commands = ["cargo check", "cargo test"]
+
+# Optional per-model pricing overrides (USD per 1M tokens).
+# [pricing."anthropic/claude-sonnet-4-6"]
+# input = 3.0
+# output = 15.0
+# cache_read = 0.30
+# cache_write = 3.75

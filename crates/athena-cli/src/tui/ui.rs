@@ -1,0 +1,1079 @@
+use athena_types::BudgetKind;
+use chrono::Utc;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+
+use crate::renderer::format_tokens;
+use crate::resume::format_picker_row;
+use crate::tui::app::{HitlInputMode, NoticeLevel, PendingHitlRequest, TranscriptEntry, TuiApp};
+use crate::tui::markdown::render_markdown_lines;
+use crate::tui::theme::Theme;
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
+    let area = frame.area();
+    if area.width < 20 || area.height < 8 {
+        return;
+    }
+
+    let chip_bar_h: u16 = if !app.composer.chips.is_empty() { 1 } else { 0 };
+    let status_bar_h: u16 = u16::from(
+        app.is_busy
+            || app.btw_in_flight
+            || app.queued_steer.is_some()
+            || app.status_toast.is_some(),
+    );
+    let hitl_h: u16 = docked_hitl_height(app, area.height);
+    let composer_inner_h = (app.composer.line_count() as u16).clamp(1, 6);
+    let composer_h = composer_inner_h + 2; // top & bottom border
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),                                  // Header
+            Constraint::Min(3),                                     // Transcript
+            Constraint::Length(hitl_h + status_bar_h + chip_bar_h), // Docked HITL / status / chips
+            Constraint::Length(composer_h),                         // Always-live composer
+            Constraint::Length(1),                                  // Keybind footer
+        ])
+        .split(area);
+
+    render_header(frame, chunks[0], app, theme);
+    render_transcript(frame, chunks[1], app, theme);
+    render_docked_zone(
+        frame,
+        chunks[2],
+        app,
+        theme,
+        hitl_h,
+        status_bar_h,
+        chip_bar_h,
+    );
+    render_composer(frame, chunks[3], app, theme);
+    render_footer(frame, chunks[4], app, theme);
+
+    // Floating autocomplete popup anchored directly above the composer/docked zone.
+    if app.pending_hitl.is_none()
+        && app.resume_overlay.is_none()
+        && let Some(ref popup) = app.popup
+        && !popup.items.is_empty()
+    {
+        render_autocomplete_popup(frame, chunks[2], chunks[3], popup, theme);
+    }
+
+    // Centered `/resume` overlay picker.
+    if let Some(ref picker) = app.resume_overlay {
+        render_resume_overlay(frame, area, picker, theme);
+    }
+}
+
+fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
+    let branch_part = app
+        .git_branch
+        .as_deref()
+        .map(|b| format!(" ({b})"))
+        .unwrap_or_default();
+    let plan_style = if app.plan_mode {
+        theme.warning().add_modifier(Modifier::BOLD)
+    } else {
+        theme.muted()
+    };
+    let line1 = Line::from(vec![
+        Span::styled(" ◆ ", theme.brand_bold()),
+        Span::styled(format!("ATHENA v{}", app.version), theme.brand_bold()),
+        Span::raw("   "),
+        Span::styled(format!("{}{branch_part}", app.workspace_name), theme.text()),
+        Span::raw("   "),
+        Span::styled(format!("coder: {}", app.coder_label), theme.accent_bold()),
+        Span::raw("   "),
+        Span::styled(app.role_badge(), plan_style),
+    ]);
+
+    let total_tok = app.session_usage.total.total_input()
+        + app.session_usage.total.output
+        + if app.is_busy {
+            app.turn_usage.total.total_input() + app.turn_usage.total.output
+        } else {
+            0
+        };
+    let cache_pct = if app.is_busy && app.turn_usage.total.total_input() > 0 {
+        app.turn_usage.cache_hit_pct()
+    } else {
+        app.session_usage.cache_hit_pct()
+    };
+    let cost = app.session_usage.total.cost_usd
+        + if app.is_busy {
+            app.turn_usage.total.cost_usd
+        } else {
+            0.0
+        };
+    let base_cost = app.session_usage.baseline_cost_usd
+        + if app.is_busy {
+            app.turn_usage.baseline_cost_usd
+        } else {
+            0.0
+        };
+    let cost_text = if cost <= 0.0 {
+        if base_cost > 0.0 {
+            format!(
+                "free (~${base_cost:.2} saved vs {})",
+                crate::renderer::short_model_name(&app.baseline_model)
+            )
+        } else {
+            "free".to_string()
+        }
+    } else {
+        format!("${cost:.3}")
+    };
+    let line2 = Line::from(vec![
+        Span::raw("   "),
+        Span::styled(format!("session: {}", app.session_id), theme.muted()),
+        Span::styled("  ·  ", theme.muted()),
+        Span::styled(
+            format!("{} tok ({cache_pct:.0}% cached)", format_tokens(total_tok)),
+            theme.text(),
+        ),
+        Span::styled("  ·  ", theme.muted()),
+        Span::styled(cost_text, theme.success()),
+    ]);
+
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(theme.border());
+    let para = Paragraph::new(vec![line1, line2]).block(block);
+    frame.render_widget(para, area);
+}
+
+fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp, theme: &Theme) {
+    let max_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if app.transcript.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::styled("  ◆ ", theme.brand_bold()),
+            Span::styled(
+                "Ready. Type a task below, `@` to attach files/folders/symbols, or `/` for commands.",
+                theme.muted(),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "    While Athena works, the composer stays live for /steer, /steer!, and /btw.",
+            theme.muted(),
+        )));
+    } else {
+        for entry in &app.transcript {
+            render_entry(
+                entry,
+                theme,
+                max_w,
+                app.expanded_details,
+                app.show_thinking,
+                &mut lines,
+            );
+        }
+    }
+
+    let total_lines = lines.len();
+    let visible_h = area.height as usize;
+    app.last_transcript_height = visible_h;
+    app.last_content_lines = total_lines;
+    let max_scroll = total_lines.saturating_sub(visible_h);
+    if app.auto_follow {
+        app.scroll_from_bottom = 0;
+    } else {
+        app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
+    }
+    let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom) as u16;
+
+    let para = Paragraph::new(lines).scroll((scroll_y, 0));
+    frame.render_widget(para, area);
+
+    // Subtle `[ ↓ Jump to latest ]` pill when scrolled up.
+    if app.scroll_from_bottom > 0 && area.height >= 2 && area.width >= 26 {
+        let label = " ↓ Jump to latest · End ";
+        let pill_w = label.chars().count() as u16;
+        let x = area.x + area.width.saturating_sub(pill_w + 2);
+        let y = area.y + area.height.saturating_sub(1);
+        let pill_rect = Rect::new(x, y, pill_w, 1);
+        let pill = Paragraph::new(Span::styled(label, theme.pill()));
+        frame.render_widget(pill, pill_rect);
+    }
+}
+
+fn render_entry(
+    entry: &TranscriptEntry,
+    theme: &Theme,
+    max_w: usize,
+    expanded: bool,
+    show_thinking: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    match entry {
+        TranscriptEntry::User { text, chips } => {
+            out.push(Line::default());
+            for (i, l) in text.lines().enumerate() {
+                let mut spans = vec![Span::styled("  ┃ ", theme.accent_bold())];
+                if i == 0 {
+                    spans.push(Span::styled("you  ", theme.accent_bold()));
+                } else {
+                    spans.push(Span::raw("     "));
+                }
+                spans.push(Span::styled(
+                    l.to_string(),
+                    theme.text().add_modifier(Modifier::BOLD),
+                ));
+                out.push(Line::from(spans));
+            }
+            if !chips.is_empty() {
+                let mut chip_spans = vec![Span::styled("  ┃      ", theme.accent_bold())];
+                for (label, tok) in chips {
+                    chip_spans.push(Span::styled(
+                        format!(" {label} ~{}t ", format_tokens(*tok)),
+                        theme.pill(),
+                    ));
+                    chip_spans.push(Span::raw(" "));
+                }
+                out.push(Line::from(chip_spans));
+            }
+        }
+        TranscriptEntry::NodeBanner { label } => {
+            out.push(Line::default());
+            out.push(Line::from(vec![
+                Span::styled("  ◆ ", theme.brand_bold()),
+                Span::styled(label.clone(), theme.brand_bold()),
+            ]));
+        }
+        TranscriptEntry::Thinking { text } => {
+            if show_thinking || expanded {
+                for l in text.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("  💭 ", theme.muted()),
+                        Span::styled(l.to_string(), theme.muted().add_modifier(Modifier::ITALIC)),
+                    ]));
+                }
+            }
+        }
+        TranscriptEntry::Assistant { text } => {
+            let rendered = render_markdown_lines(text, theme, max_w.saturating_sub(2));
+            for line in rendered {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(line.spans);
+                out.push(Line::from(spans));
+            }
+        }
+        TranscriptEntry::ToolBatch { parallel, tools } => {
+            let box_w = max_w.saturating_sub(4).clamp(24, 96);
+            let mode = if *parallel { "parallel" } else { "tool" };
+            let done_ms: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
+            let header_title = format!(" ⚙ {} {mode} ({done_ms}ms) ", tools.len());
+            let fill = box_w.saturating_sub(header_title.chars().count() + 1);
+            out.push(Line::from(Span::styled(
+                format!("  ┌─{header_title}{}┐", "─".repeat(fill)),
+                theme.border(),
+            )));
+            for t in tools {
+                let (mark, mark_style) = match t.ok {
+                    Some(true) => ("✓", theme.success()),
+                    Some(false) => ("✗", theme.error()),
+                    None => ("…", theme.warning()),
+                };
+                let dur = t
+                    .duration_ms
+                    .map(|d| format!(" ({d}ms)"))
+                    .unwrap_or_default();
+                let trunc = if t.truncated_chars > 0 {
+                    format!(" [clipped {}c]", t.truncated_chars)
+                } else {
+                    String::new()
+                };
+                let head_summary = if expanded {
+                    format!(" {}", t.args_preview)
+                } else {
+                    let first = t.summary.lines().next().unwrap_or("").trim();
+                    if first.is_empty() {
+                        format!(" {}", t.args_preview)
+                    } else {
+                        format!(" {first}")
+                    }
+                };
+                let mut spans = vec![
+                    Span::styled("  │ ", theme.border()),
+                    Span::styled(format!("{mark} "), mark_style),
+                    Span::styled(t.name.clone(), theme.text()),
+                    Span::styled(dur, theme.muted()),
+                    Span::styled(trunc, theme.warning()),
+                    Span::styled(head_summary, theme.muted()),
+                ];
+                // Keep within box width gracefully.
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                if used > max_w {
+                    spans.pop();
+                }
+                out.push(Line::from(spans));
+                if expanded && !t.summary.trim().is_empty() {
+                    for sline in t.summary.lines().take(6) {
+                        out.push(Line::from(vec![
+                            Span::styled("  │     ", theme.border()),
+                            Span::styled(sline.to_string(), theme.muted()),
+                        ]));
+                    }
+                }
+            }
+            out.push(Line::from(Span::styled(
+                format!("  └{}┘", "─".repeat(box_w + 1)),
+                theme.border(),
+            )));
+        }
+        TranscriptEntry::Diff {
+            path,
+            unified_diff,
+            added,
+            removed,
+        } => {
+            let box_w = max_w.saturating_sub(4).clamp(24, 96);
+            let hdr = format!(" diff {path} (+{added} / -{removed}) ");
+            let fill = box_w.saturating_sub(hdr.chars().count() + 1);
+            out.push(Line::from(vec![
+                Span::styled("  ╭─", theme.border()),
+                Span::styled(hdr, theme.accent_bold()),
+                Span::styled(format!("{}╮", "─".repeat(fill)), theme.border()),
+            ]));
+            let limit = if expanded { 80 } else { 24 };
+            for (count, dl) in unified_diff.lines().enumerate() {
+                if count >= limit {
+                    out.push(Line::from(Span::styled(
+                        "  │  … (press Ctrl+O to expand full diff)",
+                        theme.muted(),
+                    )));
+                    break;
+                }
+                let style = if dl.starts_with('+') && !dl.starts_with("+++") {
+                    theme.diff_add()
+                } else if dl.starts_with('-') && !dl.starts_with("---") {
+                    theme.diff_rem()
+                } else if dl.starts_with("@@") {
+                    Style::default().fg(theme.accent)
+                } else {
+                    theme.muted()
+                };
+                out.push(Line::from(vec![
+                    Span::styled("  │ ", theme.border()),
+                    Span::styled(dl.to_string(), style),
+                ]));
+            }
+            out.push(Line::from(Span::styled(
+                format!("  ╰{}╯", "─".repeat(box_w + 1)),
+                theme.border(),
+            )));
+        }
+        TranscriptEntry::Verifier {
+            command,
+            passed,
+            already_verified,
+            minified_output,
+        } => {
+            let (mark, st) = if *passed {
+                ("✓", theme.success())
+            } else {
+                ("✗", theme.error())
+            };
+            let note = if *already_verified {
+                " (already verified in turn)"
+            } else {
+                ""
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("  {mark} verify  "), st),
+                Span::styled(command.clone(), theme.text()),
+                Span::styled(note, theme.muted()),
+            ]));
+            if !*passed && !minified_output.trim().is_empty() {
+                for l in minified_output.lines().take(10) {
+                    out.push(Line::from(Span::styled(
+                        format!("      {l}"),
+                        theme.error(),
+                    )));
+                }
+            }
+        }
+        TranscriptEntry::Timing { line } => {
+            if expanded {
+                out.push(Line::from(Span::styled(format!("  {line}"), theme.muted())));
+            }
+        }
+        TranscriptEntry::BtwCard { question, answer } => {
+            let box_w = max_w.saturating_sub(4).clamp(24, 96);
+            let hdr = format!(" btw: {question} ");
+            let fill = box_w.saturating_sub(hdr.chars().count() + 1);
+            out.push(Line::default());
+            out.push(Line::from(vec![
+                Span::styled("  ╭─", theme.border_focus()),
+                Span::styled(hdr, theme.accent_bold()),
+                Span::styled(format!("{}╮", "─".repeat(fill)), theme.border_focus()),
+            ]));
+            for ml in render_markdown_lines(answer, theme, box_w.saturating_sub(2)) {
+                let mut spans = vec![Span::styled("  │ ", theme.border_focus())];
+                spans.extend(ml.spans);
+                out.push(Line::from(spans));
+            }
+            let foot = " ephemeral · not in context ";
+            let ffill = box_w.saturating_sub(foot.chars().count() + 1);
+            out.push(Line::from(vec![
+                Span::styled(format!("  ╰{}", "─".repeat(ffill)), theme.border_focus()),
+                Span::styled(format!("{foot}─╯"), theme.muted()),
+            ]));
+        }
+        TranscriptEntry::Notice { text, level } => {
+            let st = match level {
+                NoticeLevel::Info => theme.muted(),
+                NoticeLevel::Warn | NoticeLevel::Steer => theme.warning(),
+                NoticeLevel::Error => theme.error(),
+            };
+            out.push(Line::from(Span::styled(format!("  {text}"), st)));
+        }
+        TranscriptEntry::TurnHud {
+            route,
+            turn_secs,
+            turn_tokens,
+            session_tokens,
+            cache_pct,
+            cost_usd,
+            baseline_cost_usd,
+            baseline_label,
+        } => {
+            let cost_str = if *cost_usd <= 0.0 {
+                if *baseline_cost_usd > 0.0 {
+                    format!("free (~${baseline_cost_usd:.2} saved vs {baseline_label})")
+                } else {
+                    "free".to_string()
+                }
+            } else {
+                format!("${cost_usd:.3}")
+            };
+            out.push(Line::default());
+            out.push(Line::from(vec![
+                Span::styled("  [athena] ", theme.brand_bold()),
+                Span::styled(route.clone(), theme.muted()),
+            ]));
+            out.push(Line::from(vec![
+                Span::raw("           "),
+                Span::styled(
+                    format!(
+                        "turn: {turn_secs:.1}s · {} tok ({cache_pct:.0}% cached) | session: {} tok | ",
+                        format_tokens(*turn_tokens),
+                        format_tokens(*session_tokens)
+                    ),
+                    theme.muted(),
+                ),
+                Span::styled(cost_str, theme.success()),
+            ]));
+        }
+    }
+}
+
+fn docked_hitl_height(app: &TuiApp, term_h: u16) -> u16 {
+    let Some(ref pending) = app.pending_hitl else {
+        return 0;
+    };
+    let max_h = (term_h / 2).max(5);
+    let desired = match pending {
+        PendingHitlRequest::Permission { req, .. } => {
+            if req.detail.is_some() {
+                6
+            } else {
+                5
+            }
+        }
+        PendingHitlRequest::SkillInstall { card, .. } => (6 + card.findings.len().min(3)) as u16,
+        PendingHitlRequest::AskUser { req, .. } => {
+            (4 + req.options.len() + usize::from(req.allow_freeform)).min(10) as u16
+        }
+        PendingHitlRequest::ReviewPlan { plan_md, .. } => {
+            (4 + plan_md.lines().count().min(8)) as u16
+        }
+        PendingHitlRequest::ContinueBudget { .. } => 4,
+    };
+    desired.min(max_h)
+}
+
+fn render_docked_zone(
+    frame: &mut Frame,
+    area: Rect,
+    app: &TuiApp,
+    theme: &Theme,
+    hitl_h: u16,
+    status_h: u16,
+    chip_h: u16,
+) {
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(hitl_h),
+            Constraint::Length(status_h),
+            Constraint::Length(chip_h),
+        ])
+        .split(area);
+
+    if let Some(ref pending) = app.pending_hitl
+        && hitl_h > 0
+    {
+        render_hitl_card(frame, parts[0], pending, app, theme);
+    }
+
+    if status_h > 0 {
+        let line = if let Some(ref steer) = app.queued_steer {
+            Line::from(vec![
+                Span::styled(" ↳ queued for next step: ", theme.warning()),
+                Span::styled(format!("\"{steer}\""), theme.text()),
+                Span::styled("  (Esc clear · /steer! interrupt now)", theme.muted()),
+            ])
+        } else if app.is_busy || app.btw_in_flight {
+            let icon = SPINNER[app.spinner_frame % SPINNER.len()];
+            let elapsed = app.spinner_started.elapsed().as_secs_f64();
+            let lbl = if app.is_busy {
+                format!("{} {} {elapsed:.1}s", app.spinner_label, app.spinner_phase)
+            } else {
+                format!("btw running… {elapsed:.1}s")
+            };
+            Line::from(vec![
+                Span::styled(format!(" {icon} "), theme.accent_bold()),
+                Span::styled(lbl, theme.muted()),
+            ])
+        } else if let Some((ref msg, lvl)) = app.status_toast {
+            let st = match lvl {
+                NoticeLevel::Error => theme.error(),
+                NoticeLevel::Warn | NoticeLevel::Steer => theme.warning(),
+                NoticeLevel::Info => theme.success(),
+            };
+            Line::from(Span::styled(format!(" {msg}"), st))
+        } else {
+            Line::default()
+        };
+        frame.render_widget(Paragraph::new(line), parts[1]);
+    }
+
+    if chip_h > 0 && !app.composer.chips.is_empty() {
+        let mut spans = vec![Span::styled(
+            format!(
+                " attached (~{}t): ",
+                format_tokens(app.composer.total_attached_tokens())
+            ),
+            theme.muted(),
+        )];
+        for chip in &app.composer.chips {
+            spans.push(Span::styled(
+                format!(" {} ~{}t ", chip.label, format_tokens(chip.est_tokens)),
+                theme.pill(),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled("(Alt+Bksp remove)", theme.muted()));
+        frame.render_widget(Paragraph::new(Line::from(spans)), parts[2]);
+    }
+}
+
+fn render_hitl_card(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &PendingHitlRequest,
+    app: &TuiApp,
+    theme: &Theme,
+) {
+    let (title, border_style, body): (&str, Style, Vec<Line<'static>>) = match pending {
+        PendingHitlRequest::Permission { req, .. } => {
+            let is_t2 = matches!(req.tier, athena_types::RiskTier::Tier2);
+            let badge = if is_t2 { " TIER 2 " } else { " TIER 1 " };
+            let st = if is_t2 {
+                theme.error()
+            } else {
+                theme.warning()
+            };
+            let mut lines = vec![Line::from(vec![
+                Span::styled(badge, st.add_modifier(Modifier::BOLD | Modifier::REVERSED)),
+                Span::raw(" "),
+                Span::styled(req.tool_name.clone(), theme.accent_bold()),
+                Span::raw("  "),
+                Span::styled(req.action_summary.clone(), theme.text()),
+            ])];
+            if let Some(ref d) = req.detail {
+                lines.push(Line::from(Span::styled(d.clone(), theme.muted())));
+            }
+            let shortcuts = match app.hitl_input_mode {
+                HitlInputMode::ExplainReason => {
+                    "Type denial reason in composer below and press Enter (Esc cancels)".to_string()
+                }
+                _ if req.session_pattern.is_some() => {
+                    "[y] Allow once   [a] Allow session   [n] Deny   [e] Explain".to_string()
+                }
+                _ => "[y] Allow once   [n] Deny   [e] Explain".to_string(),
+            };
+            lines.push(Line::from(Span::styled(shortcuts, theme.warning())));
+            (" Permission Required ", st, lines)
+        }
+        PendingHitlRequest::SkillInstall { card, .. } => {
+            let mut lines = vec![Line::from(vec![
+                Span::styled(format!("{} ", card.name), theme.accent_bold()),
+                Span::styled(
+                    format!(
+                        "({} @ {})",
+                        card.source_repo,
+                        &card.commit_sha[..card.commit_sha.len().min(8)]
+                    ),
+                    theme.muted(),
+                ),
+            ])];
+            for f in card.findings.iter().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!("! [{}] {}", f.rule, f.detail),
+                    theme.error(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "[y] Install pinned skill   [n] Deny   [e] Explain",
+                theme.warning(),
+            )));
+            (" Skill Trust Card ", theme.error(), lines)
+        }
+        PendingHitlRequest::AskUser { req, .. } => {
+            let mut lines = vec![Line::from(Span::styled(
+                req.question.clone(),
+                theme.text().add_modifier(Modifier::BOLD),
+            ))];
+            for (i, opt) in req.options.iter().enumerate() {
+                let mark = if i == app.hitl_selected_option {
+                    "❯"
+                } else {
+                    " "
+                };
+                let st = if i == app.hitl_selected_option {
+                    theme.accent_bold()
+                } else {
+                    theme.text()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{mark} [{}] {opt}", i + 1),
+                    st,
+                )));
+            }
+            if req.allow_freeform {
+                lines.push(Line::from(Span::styled(
+                    if app.hitl_input_mode == HitlInputMode::FreeformAnswer {
+                        "Type custom answer in composer below and press Enter"
+                    } else {
+                        "↑/↓ select · Enter confirm · [0] Type custom answer"
+                    },
+                    theme.muted(),
+                )));
+            }
+            (" Question from Athena ", theme.brand_bold(), lines)
+        }
+        PendingHitlRequest::ReviewPlan {
+            plan_md, plan_path, ..
+        } => {
+            let mut lines = Vec::new();
+            let rendered =
+                render_markdown_lines(plan_md, theme, area.width.saturating_sub(4) as usize);
+            let max_preview = area.height.saturating_sub(3) as usize;
+            for ml in rendered
+                .into_iter()
+                .skip(app.hitl_plan_scroll)
+                .take(max_preview)
+            {
+                lines.push(ml);
+            }
+            let prompt = if app.hitl_input_mode == HitlInputMode::ReviseFeedback {
+                "Type revision feedback in composer below and press Enter".to_string()
+            } else {
+                format!("[a] Approve   [e] Edit $EDITOR   [r] Revise   [c] Cancel   ({plan_path})")
+            };
+            lines.push(Line::from(Span::styled(prompt, theme.warning())));
+            (" Plan Review ", theme.accent_bold(), lines)
+        }
+        PendingHitlRequest::ContinueBudget {
+            kind,
+            current,
+            limit,
+            ..
+        } => {
+            let msg = match kind {
+                BudgetKind::StepLimit => {
+                    format!("Step limit reached ({current}/{limit}). Continue for +15 more steps?")
+                }
+                BudgetKind::CostLimit => {
+                    format!("Cost limit reached ({current}/{limit}). Continue with +50% budget?")
+                }
+            };
+            let lines = vec![
+                Line::from(Span::styled(msg, theme.text())),
+                Line::from(Span::styled(
+                    "[y] Continue   [n] Stop & summarize",
+                    theme.warning(),
+                )),
+            ];
+            (" Budget Limit Reached ", theme.warning(), lines)
+        }
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(Span::styled(
+            title,
+            border_style.add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(body).block(block).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
+    let border_style =
+        if app.pending_hitl.is_some() && app.hitl_input_mode != HitlInputMode::Shortcuts {
+            theme.warning()
+        } else if app.is_busy {
+            theme.brand_bold()
+        } else {
+            theme.border_focus()
+        };
+    let title = match app.hitl_input_mode {
+        HitlInputMode::ExplainReason => " reason (Enter to send) ",
+        HitlInputMode::ReviseFeedback => " plan feedback (Enter to send) ",
+        HitlInputMode::FreeformAnswer => " custom answer (Enter to send) ",
+        HitlInputMode::Shortcuts if app.is_busy => " athena · live (type to steer, /btw to ask) ",
+        HitlInputMode::Shortcuts => " athena ",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(Span::styled(title, border_style));
+
+    let mut inner = block.inner(area);
+    inner.x += 2;
+    frame.render_widget(block, area);
+
+    let max_vis = inner.height as usize;
+    let total_lines = app.composer.lines.len();
+    let scroll_top = app
+        .composer
+        .cursor_row
+        .saturating_sub(max_vis.saturating_sub(1))
+        .min(total_lines.saturating_sub(max_vis));
+
+    let lines: Vec<Line<'static>> =
+        if app.composer.is_empty() && app.hitl_input_mode == HitlInputMode::Shortcuts {
+            let placeholder = if app.is_busy {
+                "Type guidance to steer mid-run, /steer! to interrupt, or /btw <question>…"
+            } else {
+                "Type a message, @ to mention files/folders/symbols, or / for commands…"
+            };
+            vec![Line::from(Span::styled(placeholder, theme.muted()))]
+        } else {
+            app.composer
+                .lines
+                .iter()
+                .skip(scroll_top)
+                .take(max_vis)
+                .map(|l| Line::from(Span::styled(l.clone(), theme.text())))
+                .collect()
+        };
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    // Position terminal cursor cleanly inside the composer box.
+    if app.resume_overlay.is_none()
+        && (app.pending_hitl.is_none() || app.hitl_input_mode != HitlInputMode::Shortcuts)
+    {
+        let cy = inner.y + app.composer.cursor_row.saturating_sub(scroll_top) as u16;
+        let cx = inner.x + (app.composer.cursor_col as u16).min(inner.width.saturating_sub(1));
+        frame.set_cursor_position((cx, cy));
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
+    let text = if app.expanded_details {
+        " Enter send · Shift+Enter newline · @ context · / cmd · Ctrl+O hide details · Ctrl+C cancel"
+    } else {
+        " Enter send · Shift+Enter newline · @ context · / cmd · Ctrl+O details · PgUp/Dn scroll · Ctrl+C"
+    };
+    frame.render_widget(Paragraph::new(Span::styled(text, theme.muted())), area);
+}
+
+fn render_autocomplete_popup(
+    frame: &mut Frame,
+    docked_area: Rect,
+    composer_area: Rect,
+    popup: &crate::tui::popup::PopupState,
+    theme: &Theme,
+) {
+    let (start, slice) = popup.visible_window(8);
+    let h = (slice.len() as u16) + 2;
+    let anchor_bottom = if docked_area.height > 0 {
+        docked_area.y
+    } else {
+        composer_area.y
+    };
+    let y = anchor_bottom.saturating_sub(h);
+    let w = composer_area.width.clamp(40, 92);
+    let rect = Rect::new(composer_area.x, y, w, h);
+
+    let title = match &popup.mode {
+        crate::tui::popup::PopupMode::SlashCommand => " Commands ",
+        crate::tui::popup::PopupMode::SlashArg { command } => {
+            if command == "/resume" {
+                " Resume Session "
+            } else {
+                " Model Role "
+            }
+        }
+        crate::tui::popup::PopupMode::Mention { .. } => {
+            if popup.items.len() > 8 {
+                " Context Mentions (↑/↓ scroll · Tab/Enter attach) "
+            } else {
+                " Context Mentions "
+            }
+        }
+    };
+
+    let mut lines = Vec::with_capacity(slice.len());
+    for (vis_i, item) in slice.iter().enumerate() {
+        let is_sel = start + vis_i == popup.selected;
+        let bg_style = if is_sel {
+            Style::default().bg(theme.select_bg)
+        } else {
+            Style::default().bg(theme.overlay_bg)
+        };
+        let p_style = if is_sel {
+            theme.accent_bold().bg(theme.select_bg)
+        } else {
+            theme.text().bg(theme.overlay_bg)
+        };
+        let s_style = theme.muted().bg(if is_sel {
+            theme.select_bg
+        } else {
+            theme.overlay_bg
+        });
+        let cursor = if is_sel { "❯ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(cursor, p_style),
+            Span::styled(format!("{} ", item.icon), bg_style),
+            Span::styled(format!("{:<26}", item.primary), p_style),
+            Span::styled(format!(" {}", item.secondary), s_style),
+        ]));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .style(Style::default().bg(theme.overlay_bg))
+        .title(Span::styled(title, theme.accent_bold()));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_resume_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &crate::resume::ResumePickerState,
+    theme: &Theme,
+) {
+    let w = area.width.saturating_sub(8).clamp(40, 108);
+    let h = area.height.saturating_sub(6).clamp(8, 16);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    let title = if picker.filter.is_empty() {
+        " Resume Session (↑/↓ · type to filter · Enter select · Esc cancel) ".to_string()
+    } else {
+        format!(" Resume Session · filter: {} ", picker.filter)
+    };
+    let now = Utc::now();
+    let indices = picker.filtered_indices();
+    let max_rows = h.saturating_sub(2) as usize;
+    let mut lines = Vec::new();
+    if indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no matching sessions)",
+            theme.muted(),
+        )));
+    } else {
+        let half = max_rows / 2;
+        let start = picker
+            .selected
+            .saturating_sub(half)
+            .min(indices.len().saturating_sub(max_rows));
+        let end = (start + max_rows).min(indices.len());
+        for (vis_i, &idx) in indices[start..end].iter().enumerate() {
+            let is_sel = start + vis_i == picker.selected;
+            let row = format_picker_row(
+                &picker.items[idx],
+                is_sel,
+                now,
+                false,
+                w.saturating_sub(4) as usize,
+            );
+            let st = if is_sel {
+                theme.accent_bold().bg(theme.select_bg)
+            } else {
+                theme.text()
+            };
+            lines.push(Line::from(Span::styled(row, st)));
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .style(Style::default().bg(theme.overlay_bg))
+        .title(Span::styled(title, theme.brand_bold()));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::composer::Composer;
+    use crate::tui::popup::{IndexedItem, MentionKind, WorkspaceIndex};
+    use athena_types::{ContextRef, PermissionRequest, RiskTier};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+    use tokio::sync::oneshot;
+
+    fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut term = Terminal::new(backend).expect("term");
+        let theme = Theme::dark();
+        term.draw(|f| draw(f, app, &theme)).expect("draw");
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn make_app() -> TuiApp {
+        TuiApp::new(
+            "0.1.0".into(),
+            "example".into(),
+            Some("main".into()),
+            "chat-1".into(),
+            "qwen3.8-27b".into(),
+            "sonnet".into(),
+            false,
+            false,
+            Composer::new(),
+        )
+    }
+
+    #[test]
+    fn composer_stays_live_while_busy_with_spinner_and_queued_steer() {
+        let mut app = make_app();
+        app.start_turn("Add webhook retries", &[]);
+        app.queued_steer = Some("also add X-Webhook-Event".into());
+        app.composer.insert_paste("follow up note");
+
+        let screen = render_to_string(&mut app, 100, 30);
+        assert!(screen.contains("follow up note"), "got:\n{screen}");
+        assert!(screen.contains("queued for next step"), "got:\n{screen}");
+        assert!(screen.contains("X-Webhook-Event"), "got:\n{screen}");
+        assert!(screen.contains("Add webhook retries"), "got:\n{screen}");
+    }
+
+    #[test]
+    fn slash_and_mention_popups_render_above_composer() {
+        let mut app = make_app();
+        app.workspace_index = WorkspaceIndex {
+            items: vec![
+                IndexedItem {
+                    kind: MentionKind::Special,
+                    label: "@diff".into(),
+                    insert_text: "@diff".into(),
+                    detail: "Unstaged git diff".into(),
+                    context_ref: ContextRef::GitDiff { staged: false },
+                    est_tokens: 400,
+                },
+                IndexedItem {
+                    kind: MentionKind::File,
+                    label: "src/app.ts".into(),
+                    insert_text: "@src/app.ts".into(),
+                    detail: "~420t".into(),
+                    context_ref: ContextRef::File {
+                        path: PathBuf::from("src/app.ts"),
+                        line_range: None,
+                    },
+                    est_tokens: 420,
+                },
+            ],
+        };
+
+        app.composer.set_text("/st");
+        app.refresh_popup();
+        let slash_screen = render_to_string(&mut app, 100, 28);
+        assert!(slash_screen.contains("Commands"), "got:\n{slash_screen}");
+        assert!(slash_screen.contains("/steer"), "got:\n{slash_screen}");
+
+        app.composer.set_text("Check @src/ap");
+        app.refresh_popup();
+        let mention_screen = render_to_string(&mut app, 100, 28);
+        assert!(
+            mention_screen.contains("Context Mentions"),
+            "got:\n{mention_screen}"
+        );
+        assert!(
+            mention_screen.contains("src/app.ts"),
+            "got:\n{mention_screen}"
+        );
+    }
+
+    #[test]
+    fn docked_hitl_card_and_markdown_diffs_render_at_narrow_and_wide_sizes() {
+        let mut app = make_app();
+        app.transcript.push(TranscriptEntry::Assistant {
+            text: "# Summary\n\n```ts\nconst ok = true;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+                .into(),
+        });
+        app.transcript.push(TranscriptEntry::Diff {
+            path: "src/app.ts".into(),
+            unified_diff: "@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n".into(),
+            added: 1,
+            removed: 1,
+        });
+        let (tx, _rx) = oneshot::channel();
+        app.pending_hitl = Some(PendingHitlRequest::Permission {
+            req: PermissionRequest {
+                tool_name: "bash".into(),
+                tier: RiskTier::Tier2,
+                action_summary: "rm -rf dist".into(),
+                session_pattern: None,
+                detail: Some("Deletes build folder".into()),
+            },
+            reply: tx,
+        });
+
+        let narrow = render_to_string(&mut app, 80, 24);
+        assert!(narrow.contains("Permission Required"), "got:\n{narrow}");
+        assert!(narrow.contains("TIER 2"), "got:\n{narrow}");
+
+        let wide = render_to_string(&mut app, 160, 50);
+        assert!(wide.contains("Summary"), "got:\n{wide}");
+        assert!(wide.contains("╭─ ts"), "got:\n{wide}");
+        assert!(wide.contains("diff src/app.ts"), "got:\n{wide}");
+        assert!(wide.contains("Permission Required"), "got:\n{wide}");
+    }
+}

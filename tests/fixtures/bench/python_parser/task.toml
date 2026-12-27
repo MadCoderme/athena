@@ -1,0 +1,4 @@
+name = "python_parser"
+language = "python"
+prompt = "Fix the bug in parser.py so `parse_csv` strips whitespace around items."
+verify_cmd = "python3 -m unittest discover"

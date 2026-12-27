@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/athena-types",
+    "crates/athena-providers",
+    "crates/athena-tools",
+    "crates/athena-skills",
+    "crates/athena-core",
+    "crates/athena-bench",
+    "crates/athena-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+athena-types = { path = "crates/athena-types" }
+athena-providers = { path = "crates/athena-providers" }
+athena-tools = { path = "crates/athena-tools" }
+athena-skills = { path = "crates/athena-skills" }
+athena-core = { path = "crates/athena-core" }
+athena-bench = { path = "crates/athena-bench" }
+
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+futures-core = "0.3"
+futures-util = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+pulldown-cmark = { version = "0.12", default-features = false }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustix = { version = "1", features = ["event"] }
+rustyline = "15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+similar = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "fs", "net", "signal"] }
+tokio-util = "0.7"
+toml = "0.8"
+tree-sitter = "0.24"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

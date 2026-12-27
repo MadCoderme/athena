@@ -1,0 +1,4 @@
+name = "rust_adder"
+language = "rust"
+prompt = "Fix the bug in src/lib.rs so `add` returns the sum of `a` and `b`."
+verify_cmd = "cargo test"

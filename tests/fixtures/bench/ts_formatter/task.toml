@@ -1,0 +1,4 @@
+name = "ts_formatter"
+language = "typescript"
+prompt = "Fix the bug in formatter.mjs so `formatTag` trims whitespace and lowercases the tag."
+verify_cmd = "node --test"

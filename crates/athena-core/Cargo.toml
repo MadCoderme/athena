@@ -1,0 +1,29 @@
+[package]
+name = "athena-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+athena-types.workspace = true
+athena-providers.workspace = true
+athena-tools.workspace = true
+athena-skills.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }

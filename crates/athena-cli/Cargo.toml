@@ -1,0 +1,35 @@
+[package]
+name = "athena-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "athena"
+path = "src/main.rs"
+
+[dependencies]
+athena-types.workspace = true
+athena-tools.workspace = true
+athena-skills.workspace = true
+athena-core.workspace = true
+athena-bench.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+rustyline.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "signal", "io-std", "io-util"] }
+tokio-util.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
