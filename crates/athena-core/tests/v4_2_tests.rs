@@ -224,6 +224,7 @@ fn build_engine(
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     }
 }
 

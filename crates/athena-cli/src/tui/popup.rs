@@ -261,6 +261,30 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         takes_arg: false,
     },
     SlashCommandSpec {
+        name: "/ext",
+        usage: "/ext",
+        description: "Browse, toggle & install modular extensions",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/sandbox",
+        usage: "/sandbox [list|diff <id>|discard <id>|clean]",
+        description: "List, inspect, or clean active experiment sandboxes",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/memory",
+        usage: "/memory [list|add <rule>|delete <id>|clear|promote <id>]",
+        description: "Inspect, add, delete, clear, or promote learned lessons",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/remember",
+        usage: "/remember <slug> <instructions>",
+        description: "Save a reusable procedural skill in .athena/skills/",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/steer",
         usage: "/steer <msg>",
         description: "Queue mid-run guidance for next step",

@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use athena_types::{
-    BudgetKind, PermissionDecision, PermissionRequest, PlanDecision, RiskTier, SkillRiskLevel,
-    SkillTrustCard, UserAnswer, UserQuestion,
+    BudgetKind, ExtensionTrustCard, PermissionDecision, PermissionRequest, PlanDecision, RiskTier,
+    SkillRiskLevel, SkillTrustCard, UserAnswer, UserQuestion,
 };
 use serde_json::Value;
 
@@ -20,6 +20,25 @@ pub trait InteractionHandler: Send + Sync {
         &self,
         card: SkillTrustCard,
     ) -> Result<PermissionDecision, CoreError>;
+    async fn confirm_extension_install(
+        &self,
+        card: ExtensionTrustCard,
+    ) -> Result<PermissionDecision, CoreError> {
+        // Default bridge so existing InteractionHandler impls continue compiling seamlessly.
+        let as_skill = SkillTrustCard {
+            id: card.id,
+            name: card.name,
+            source_repo: card.source,
+            skill_path: card.format.as_str().to_string(),
+            commit_sha: card.commit_sha.unwrap_or_else(|| "local".to_string()),
+            trusted: card.trusted,
+            risk_level: card.risk_level,
+            bundled_files: card.components_summary,
+            has_scripts: card.permissions.requests_elevated_access(),
+            findings: card.findings,
+        };
+        self.confirm_skill_install(as_skill).await
+    }
     async fn ask_user(&self, req: UserQuestion) -> Result<UserAnswer, CoreError>;
     async fn review_plan(&self, plan_md: &str, plan_path: &Path)
     -> Result<PlanDecision, CoreError>;
@@ -110,6 +129,27 @@ impl InteractionHandler for AutoPolicyHandler {
         } else {
             Ok(PermissionDecision::DenyWithReason(format!(
                 "Skill install `{}` requires interactive approval.",
+                card.id
+            )))
+        }
+    }
+
+    async fn confirm_extension_install(
+        &self,
+        card: ExtensionTrustCard,
+    ) -> Result<PermissionDecision, CoreError> {
+        if card.risk_level == SkillRiskLevel::High && !self.allow_high_risk_skills {
+            return Ok(PermissionDecision::DenyWithReason(format!(
+                "Refused high-risk extension `{}` automatically ({} security finding(s)).",
+                card.id,
+                card.findings.len()
+            )));
+        }
+        if self.allow_tier2 && card.risk_level != SkillRiskLevel::High {
+            Ok(PermissionDecision::AllowOnce)
+        } else {
+            Ok(PermissionDecision::DenyWithReason(format!(
+                "Extension install `{}` requires interactive approval.",
                 card.id
             )))
         }
@@ -364,13 +404,51 @@ pub fn classify_tool_risk(
     match tool_name {
         "list_dir" | "search" | "read_file" | "read_blob" | "ast_repo_map" | "ast_outline"
         | "read_symbol" | "git_status" | "git_diff" | "delegate_scout" | "activate_skill"
-        | "search_skills" | "ask_user" => PermissionRequest {
-            tool_name: tool_name.to_string(),
-            tier: RiskTier::Tier0,
-            action_summary: tool_name.to_string(),
-            session_pattern: None,
-            detail: None,
-        },
+        | "search_skills" | "ask_user" | "sandbox_diff" | "sandbox_discard" | "review_diff" => {
+            PermissionRequest {
+                tool_name: tool_name.to_string(),
+                tier: RiskTier::Tier0,
+                action_summary: tool_name.to_string(),
+                session_pattern: None,
+                detail: None,
+            }
+        }
+        "sandbox_run" | "sandbox_fork" => {
+            let network = args
+                .get("network")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if network {
+                PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier2,
+                    action_summary: format!("{tool_name}(network=true)"),
+                    session_pattern: None,
+                    detail: Some("Network-enabled sandbox requires confirmation.".to_string()),
+                }
+            } else {
+                PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: tool_name.to_string(),
+                    session_pattern: None,
+                    detail: None,
+                }
+            }
+        }
+        "sandbox_promote" => {
+            let id = args
+                .get("sandbox_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            PermissionRequest {
+                tool_name: tool_name.to_string(),
+                tier: RiskTier::Tier1,
+                action_summary: format!("sandbox_promote({id})"),
+                session_pattern: Some("sandbox_promote".to_string()),
+                detail: Some("Apply verified sandbox diff into the real workspace.".to_string()),
+            }
+        }
         "write_file" | "edit_file" => {
             let path = args
                 .get("path")

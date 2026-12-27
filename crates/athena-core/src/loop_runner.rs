@@ -3,13 +3,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use athena_ext::HookRunner;
 use athena_providers::{ChatRequest, PricingTable, ProviderAdapter, ProviderEvent};
 use athena_skills::{SkillManager, SkillRegistry, StagedSkill};
 use athena_tools::{ToolContext, ToolRegistry};
 use athena_types::{
     AgentEvent, BudgetKind, ContentPart, GraphNode, Message, MessageRole, ModelRole,
-    PermissionDecision, RiskTier, SessionUsage, SkillScriptPolicy, SkillsConfig, TokenUsage,
-    ToolCallSummary, ToolDefinition, UserQuestion,
+    PermissionDecision, PermissionRequest, RiskTier, SessionUsage, SkillRemoteSearchPolicy,
+    SkillScriptPolicy, SkillsConfig, SubagentSpec, TokenUsage, ToolCallSummary, ToolDefinition,
+    UserQuestion,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ use crate::context::{ContextState, ContextStrategy};
 use crate::events::EventSink;
 use crate::hitl::{InteractionHandler, SessionAllowlist, classify_tool_risk};
 use crate::session::SessionStore;
+use crate::swarm::{SwarmContext, SwarmOrchestrator};
 use crate::turn_control::TurnControl;
 use crate::verifier::TurnVerificationTracker;
 
@@ -34,6 +37,10 @@ pub const DELEGATE_SCOUT_TOOL_NAME: &str = "delegate_scout";
 pub const ACTIVATE_SKILL_TOOL_NAME: &str = "activate_skill";
 pub const SEARCH_SKILLS_TOOL_NAME: &str = "search_skills";
 pub const INSTALL_SKILL_TOOL_NAME: &str = "install_skill";
+pub const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
+pub const SWARM_MAP_TOOL_NAME: &str = "swarm_map";
+pub const SWARM_RACE_TOOL_NAME: &str = "swarm_race";
+pub const REVIEW_DIFF_TOOL_NAME: &str = "review_diff";
 pub const SCOUT_ALLOWED_TOOLS: &[&str] = &[
     "list_dir",
     "search",
@@ -116,6 +123,8 @@ pub struct NodeLoopParams<'a> {
     pub progress_notes: Option<&'a mut Vec<String>>,
     pub hitl_wait_ms: Option<&'a mut u64>,
     pub verification_tracker: Option<&'a mut TurnVerificationTracker>,
+    pub hook_runner: Option<Arc<HookRunner>>,
+    pub swarm_ctx: Option<Arc<SwarmContext>>,
 }
 
 fn delegate_scout_tool_def() -> ToolDefinition {
@@ -179,10 +188,95 @@ fn install_skill_tool_def() -> ToolDefinition {
     }
 }
 
+fn spawn_subagent_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: SPAWN_SUBAGENT_TOOL_NAME.to_string(),
+        description: "Delegate a narrow, focused subtask to a single fresh-context subagent worker and return its concise report.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Short worker identifier" },
+                "goal": { "type": "string", "description": "Concrete task goal" },
+                "role": { "type": "string", "enum": ["scout", "coder", "escalate", "verify"], "description": "Worker role (default coder)" },
+                "owned_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative write scope" },
+                "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit tool allowlist" },
+                "isolated_sandbox": { "type": "boolean", "description": "Run inside an isolated git worktree sandbox" },
+                "max_steps": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "max_cost_usd": { "type": "number" }
+            },
+            "required": ["id", "goal"]
+        }),
+    }
+}
+
+fn swarm_map_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: SWARM_MAP_TOOL_NAME.to_string(),
+        description: "Run parallel workers in isolated git worktrees over strictly disjoint `owned_paths`. Rejects overlapping paths before spawning; merges cleanly and runs the verifier before promoting.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "goal": { "type": "string" },
+                            "role": { "type": "string", "enum": ["scout", "coder", "escalate"] },
+                            "owned_paths": { "type": "array", "items": { "type": "string" } },
+                            "max_steps": { "type": "integer" },
+                            "max_cost_usd": { "type": "number" }
+                        },
+                        "required": ["id", "goal", "owned_paths"]
+                    }
+                }
+            },
+            "required": ["tasks"]
+        }),
+    }
+}
+
+fn swarm_race_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: SWARM_RACE_TOOL_NAME.to_string(),
+        description: "Speculatively race N competing strategies in parallel isolated worktrees; promotes the first patch passing verification and cancels losing workers immediately.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "goal": { "type": "string", "description": "Problem/bug to solve" },
+                "strategies": { "type": "array", "items": { "type": "string" }, "description": "Distinct hypotheses/strategies to race in parallel" },
+                "max_steps": { "type": "integer", "minimum": 1, "maximum": 30 }
+            },
+            "required": ["goal"]
+        }),
+    }
+}
+
+fn review_diff_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: REVIEW_DIFF_TOOL_NAME.to_string(),
+        description: "Spawn a fresh-context read-only critic subagent to review the current diff against original requirements and verifier output (zero sunk-cost bias).".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "requirements": { "type": "string", "description": "Original user requirements" },
+                "diff": { "type": "string", "description": "Optional explicit unified diff (defaults to git diff)" },
+                "verifier_output": { "type": "string", "description": "Actual verifier command output" }
+            },
+            "required": ["requirements"]
+        }),
+    }
+}
+
 fn is_orchestrator_read_only(name: &str) -> bool {
     matches!(
         name,
-        DELEGATE_SCOUT_TOOL_NAME | ACTIVATE_SKILL_TOOL_NAME | SEARCH_SKILLS_TOOL_NAME
+        DELEGATE_SCOUT_TOOL_NAME
+            | ACTIVATE_SKILL_TOOL_NAME
+            | SEARCH_SKILLS_TOOL_NAME
+            | REVIEW_DIFF_TOOL_NAME
     )
 }
 
@@ -214,6 +308,15 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
     if params.skill_registry.is_some() && !params.read_only_only {
         tool_defs.push(search_skills_tool_def());
         tool_defs.push(install_skill_tool_def());
+    }
+    if params.swarm_ctx.as_ref().is_some_and(|s| s.config.enabled)
+        && !params.read_only_only
+        && params.tool_allowlist.is_none()
+    {
+        tool_defs.push(spawn_subagent_tool_def());
+        tool_defs.push(swarm_map_tool_def());
+        tool_defs.push(swarm_race_tool_def());
+        tool_defs.push(review_diff_tool_def());
     }
     tool_defs.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -361,6 +464,11 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         checkpoint_path: outcome.checkpoint_path.display().to_string(),
                     })
                     .await;
+                if let Some(ref hr) = params.hook_runner {
+                    let _ = hr
+                        .run_on_compact(workspace_root, outcome.before_tokens, outcome.after_tokens)
+                        .await;
+                }
             }
         }
 
@@ -695,11 +803,17 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                 serde_json::from_str(&call.args_raw)
                     .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
             };
-            let is_ro = is_orchestrator_read_only(&call.name)
-                || params
-                    .tools
-                    .get(&call.name)
-                    .is_some_and(|t| t.is_read_only());
+            let network_sandbox = matches!(call.name.as_str(), "sandbox_run" | "sandbox_fork")
+                && parsed_args
+                    .get("network")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let is_ro = !network_sandbox
+                && (is_orchestrator_read_only(&call.name)
+                    || params
+                        .tools
+                        .get(&call.name)
+                        .is_some_and(|t| t.is_read_only()));
             assistant_parts.push(ContentPart::ToolUse {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -816,6 +930,34 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         continue;
                     }
 
+                    if call.name == REVIEW_DIFF_TOOL_NAME {
+                        let t0 = Instant::now();
+                        let (content, is_err) = run_review_diff_tool(
+                            params.swarm_ctx.as_ref(),
+                            args,
+                            params.pricing,
+                            params.baseline_model,
+                            params.usage,
+                            &params.sink,
+                            params.cancel.clone(),
+                        )
+                        .await;
+                        let dur = t0.elapsed().as_millis() as u64;
+                        batch_outputs.insert(
+                            offset,
+                            BatchEntry {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                raw_content: content.clone(),
+                                content,
+                                duration_ms: dur,
+                                truncated_chars: 0,
+                                is_error: is_err,
+                            },
+                        );
+                        continue;
+                    }
+
                     if call.name == ACTIVATE_SKILL_TOOL_NAME {
                         let t0 = Instant::now();
                         let (content, is_err) =
@@ -841,6 +983,9 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         let (content, is_err) = run_search_skills(
                             params.skill_registry.as_ref(),
                             params.skills_config,
+                            params.interaction.as_ref(),
+                            &params.sink,
+                            hitl_wait_ms.as_deref_mut(),
                             args,
                         )
                         .await;
@@ -908,9 +1053,22 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                     let allowed_by_list = params
                         .tool_allowlist
                         .is_none_or(|list| list.contains(&call.name.as_str()));
+                    let hook_runner_clone = params.hook_runner.clone();
 
                     join_set.spawn(async move {
                         let t0 = Instant::now();
+                        if let Some(ref hr) = hook_runner_clone {
+                            let pre = hr
+                                .run_pre_tool(ctx.runtime.root(), &call_name, &args_clone)
+                                .await;
+                            if !pre.allow {
+                                let dur = t0.elapsed().as_millis() as u64;
+                                let reason = pre.reason.unwrap_or_else(|| {
+                                    format!("Blocked by pre_tool hook: `{call_name}`")
+                                });
+                                return (offset, call_id, call_name, reason, true, dur);
+                            }
+                        }
                         let res = match tool_opt {
                             Some(_) if !allowed_by_list => Ok(athena_tools::ToolOutput::err(
                                 format!("Tool `{call_name}` is not permitted in this node."),
@@ -927,14 +1085,29 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         };
                         let dur = t0.elapsed().as_millis() as u64;
                         match res {
-                            Ok(out) => (
-                                offset,
-                                call_id,
-                                call_name,
-                                format!("{}{scoped_suffix}", out.content),
-                                out.is_error,
-                                dur,
-                            ),
+                            Ok(mut out) => {
+                                if let Some(ref hr) = hook_runner_clone {
+                                    for note in hr
+                                        .run_post_tool(
+                                            ctx.runtime.root(),
+                                            &call_name,
+                                            &out.content,
+                                            out.is_error,
+                                        )
+                                        .await
+                                    {
+                                        out.content.push_str(&format!("\n[hook] {note}"));
+                                    }
+                                }
+                                (
+                                    offset,
+                                    call_id,
+                                    call_name,
+                                    format!("{}{scoped_suffix}", out.content),
+                                    out.is_error,
+                                    dur,
+                                )
+                            }
                             Err(e) => (
                                 offset,
                                 call_id,
@@ -1046,7 +1219,24 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                 // Special HITL-gated flow for `install_skill` and script-policy guard for `bash`.
                 let mut hard_interrupted_tool = false;
                 let mut exec_started: Option<Instant> = None;
-                let (mut raw_content, is_error, diffs) = if call.name == INSTALL_SKILL_TOOL_NAME {
+                let (mut raw_content, is_error, diffs) = if matches!(
+                    call.name.as_str(),
+                    SPAWN_SUBAGENT_TOOL_NAME | SWARM_MAP_TOOL_NAME | SWARM_RACE_TOOL_NAME
+                ) {
+                    exec_started = Some(Instant::now());
+                    let (msg, is_err) = run_swarm_tool(
+                        &call.name,
+                        params.swarm_ctx.as_ref(),
+                        args,
+                        params.pricing,
+                        params.baseline_model,
+                        params.usage,
+                        &params.sink,
+                        params.cancel.clone(),
+                    )
+                    .await;
+                    (msg, is_err, Vec::new())
+                } else if call.name == INSTALL_SKILL_TOOL_NAME {
                     params.sink.flush().await;
                     let (msg, is_err) = run_install_skill(
                         params.skill_manager,
@@ -1140,51 +1330,94 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                     } else {
                         // Start execution latency timer strictly AFTER permission is granted.
                         exec_started = Some(Instant::now());
-                        let res = match params.tools.get(&call.name) {
-                            Some(t) => {
-                                if let Some(tc) = turn_control.as_deref() {
-                                    let hard_notify = Arc::clone(&tc.hard_interrupt);
-                                    tokio::select! {
-                                        biased;
-                                        _ = params.cancel.cancelled() => {
-                                            return Ok(NodeOutcome::Cancelled);
+                        let pre_block = if let Some(ref hr) = params.hook_runner {
+                            let pre = hr
+                                .run_pre_tool(params.tool_ctx.runtime.root(), &call.name, args)
+                                .await;
+                            if !pre.allow {
+                                Some(pre.reason.unwrap_or_else(|| {
+                                    format!("Blocked by pre_tool hook: `{}`", call.name)
+                                }))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(block_msg) = pre_block {
+                            (block_msg, true, Vec::new())
+                        } else {
+                            let res = match params.tools.get(&call.name) {
+                                Some(t) => {
+                                    if let Some(tc) = turn_control.as_deref() {
+                                        let hard_notify = Arc::clone(&tc.hard_interrupt);
+                                        tokio::select! {
+                                            biased;
+                                            _ = params.cancel.cancelled() => {
+                                                return Ok(NodeOutcome::Cancelled);
+                                            }
+                                            _ = hard_notify.notified() => {
+                                                hard_interrupted_tool = true;
+                                                Ok(athena_tools::ToolOutput::err(
+                                                    "Interrupted by user steering.",
+                                                ))
+                                            }
+                                            r = t.execute(params.tool_ctx, args.clone()) => r,
                                         }
-                                        _ = hard_notify.notified() => {
-                                            hard_interrupted_tool = true;
-                                            Ok(athena_tools::ToolOutput::err(
-                                                "Interrupted by user steering.",
-                                            ))
+                                    } else {
+                                        tokio::select! {
+                                            _ = params.cancel.cancelled() => {
+                                                return Ok(NodeOutcome::Cancelled);
+                                            }
+                                            r = t.execute(params.tool_ctx, args.clone()) => r,
                                         }
-                                        r = t.execute(params.tool_ctx, args.clone()) => r,
-                                    }
-                                } else {
-                                    tokio::select! {
-                                        _ = params.cancel.cancelled() => {
-                                            return Ok(NodeOutcome::Cancelled);
-                                        }
-                                        r = t.execute(params.tool_ctx, args.clone()) => r,
                                     }
                                 }
+                                None => Ok(athena_tools::ToolOutput::err(format!(
+                                    "Unknown tool: `{}`",
+                                    call.name
+                                ))),
+                            };
+                            match res {
+                                Ok(out) => (out.content, out.is_error, out.diffs),
+                                Err(e) => (e.to_string(), true, Vec::new()),
                             }
-                            None => Ok(athena_tools::ToolOutput::err(format!(
-                                "Unknown tool: `{}`",
-                                call.name
-                            ))),
-                        };
-                        match res {
-                            Ok(out) => (out.content, out.is_error, out.diffs),
-                            Err(e) => (e.to_string(), true, Vec::new()),
                         }
                     }
                 };
                 if !mut_scoped_suffix.is_empty() {
                     raw_content.push_str(&mut_scoped_suffix);
                 }
+                let has_diffs = !diffs.is_empty();
+                if let Some(ref hr) = params.hook_runner {
+                    let ws = params.tool_ctx.runtime.root();
+                    for note in hr
+                        .run_post_tool(ws, &call.name, &raw_content, is_error)
+                        .await
+                    {
+                        raw_content.push_str(&format!("\n[hook] {note}"));
+                    }
+                    if !is_error
+                        && (has_diffs || matches!(call.name.as_str(), "write_file" | "edit_file"))
+                    {
+                        let edited_path = diffs
+                            .first()
+                            .map(|d| d.path.as_str())
+                            .or_else(|| {
+                                args.get("path")
+                                    .or_else(|| args.get("file_path"))
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("");
+                        for note in hr.run_post_edit(ws, edited_path, &call.name).await {
+                            raw_content.push_str(&format!("\n[hook] {note}"));
+                        }
+                    }
+                }
                 let dur = exec_started
                     .map(|t| t.elapsed().as_millis() as u64)
                     .unwrap_or(0);
 
-                let has_diffs = !diffs.is_empty();
                 for diff in diffs {
                     if let Some(meta) = checkpoint_meta.as_deref_mut() {
                         meta.modified_files.insert(diff.path.clone());
@@ -1483,6 +1716,8 @@ async fn run_delegate_scout(
         progress_notes: None,
         hitl_wait_ms: None,
         verification_tracker: None,
+        hook_runner: None,
+        swarm_ctx: None,
     }))
     .await;
 
@@ -1504,6 +1739,189 @@ async fn run_delegate_scout(
         ),
         Ok(NodeOutcome::Cancelled) => ("Scout cancelled.".to_string(), true),
         Err(e) => (format!("Scout error: {e}"), true),
+    }
+}
+
+async fn record_worker_usage(
+    parent_usage: &mut SessionUsage,
+    worker_usage: &SessionUsage,
+    pricing: &PricingTable,
+    baseline_model: &str,
+    sink: &Arc<dyn EventSink>,
+) {
+    if worker_usage.by_role.is_empty() {
+        return;
+    }
+    for (role, tok) in &worker_usage.by_role {
+        let base_delta = pricing.baseline_cost(baseline_model, tok.total_input(), tok.output);
+        parent_usage.record(*role, tok, base_delta);
+    }
+    sink.emit(AgentEvent::UsageUpdated {
+        usage: parent_usage.clone(),
+        est_saved_pct: parent_usage.est_saved_pct(),
+    })
+    .await;
+}
+
+async fn run_review_diff_tool(
+    swarm_ctx: Option<&Arc<SwarmContext>>,
+    args: &Value,
+    pricing: &PricingTable,
+    baseline_model: &str,
+    parent_usage: &mut SessionUsage,
+    sink: &Arc<dyn EventSink>,
+    cancel: CancellationToken,
+) -> (String, bool) {
+    let Some(ctx) = swarm_ctx else {
+        return ("Swarm context is not enabled.".to_string(), true);
+    };
+    let reqs = args
+        .get("requirements")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let diff = args.get("diff").and_then(Value::as_str).map(String::from);
+    let verifier_out = args
+        .get("verifier_output")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    match SwarmOrchestrator::review_diff(ctx, reqs, diff, verifier_out, cancel).await {
+        Ok((report, usage)) => {
+            record_worker_usage(parent_usage, &usage, pricing, baseline_model, sink).await;
+            let text = serde_json::to_string_pretty(&report).unwrap_or(report.summary);
+            (text, false)
+        }
+        Err(e) => (format!("review_diff failed: {e}"), true),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_swarm_tool(
+    tool_name: &str,
+    swarm_ctx: Option<&Arc<SwarmContext>>,
+    args: &Value,
+    pricing: &PricingTable,
+    baseline_model: &str,
+    parent_usage: &mut SessionUsage,
+    sink: &Arc<dyn EventSink>,
+    cancel: CancellationToken,
+) -> (String, bool) {
+    let Some(ctx) = swarm_ctx else {
+        return ("Swarm context is not enabled.".to_string(), true);
+    };
+    match tool_name {
+        SPAWN_SUBAGENT_TOOL_NAME => {
+            let spec: SubagentSpec = match serde_json::from_value(args.clone()) {
+                Ok(s) => s,
+                Err(e) => return (format!("Invalid spawn_subagent args: {e}"), true),
+            };
+            match SwarmOrchestrator::spawn_subagent(ctx, spec, cancel).await {
+                Ok(outcome) => {
+                    record_worker_usage(
+                        parent_usage,
+                        &outcome.usage,
+                        pricing,
+                        baseline_model,
+                        sink,
+                    )
+                    .await;
+                    let is_err = outcome.status != athena_types::SwarmWorkerStatus::Succeeded;
+                    (
+                        format!(
+                            "[subagent {} | {} | {}ms]\n{}",
+                            outcome.worker_id,
+                            outcome.status.as_str(),
+                            outcome.elapsed_ms,
+                            outcome.summary
+                        ),
+                        is_err,
+                    )
+                }
+                Err(e) => (format!("spawn_subagent failed: {e}"), true),
+            }
+        }
+        SWARM_MAP_TOOL_NAME => {
+            let Some(raw_tasks) = args.get("tasks") else {
+                return ("Missing required `tasks` array.".to_string(), true);
+            };
+            let tasks: Vec<SubagentSpec> = match serde_json::from_value(raw_tasks.clone()) {
+                Ok(t) => t,
+                Err(e) => return (format!("Invalid swarm_map tasks: {e}"), true),
+            };
+            match SwarmOrchestrator::swarm_map(ctx, tasks, cancel).await {
+                Ok(res) => {
+                    record_worker_usage(
+                        parent_usage,
+                        &res.total_usage,
+                        pricing,
+                        baseline_model,
+                        sink,
+                    )
+                    .await;
+                    let mut lines = vec![res.summary];
+                    for w in &res.workers {
+                        lines.push(format!(
+                            "- `{}` [{} | {}ms]: {}",
+                            w.worker_id,
+                            w.status.as_str(),
+                            w.elapsed_ms,
+                            first_line_summary(&w.summary)
+                        ));
+                    }
+                    if !res.conflicts.is_empty() {
+                        lines.push(format!("Conflicts: {}", res.conflicts.join("; ")));
+                    }
+                    (lines.join("\n"), !res.verifier_passed)
+                }
+                Err(e) => (format!("swarm_map rejected: {e}"), true),
+            }
+        }
+        SWARM_RACE_TOOL_NAME => {
+            let goal = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let strategies: Vec<String> = args
+                .get("strategies")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let max_steps = args
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            match SwarmOrchestrator::swarm_race(ctx, goal, strategies, max_steps, cancel).await {
+                Ok(res) => {
+                    record_worker_usage(
+                        parent_usage,
+                        &res.total_usage,
+                        pricing,
+                        baseline_model,
+                        sink,
+                    )
+                    .await;
+                    let mut lines = vec![res.summary];
+                    for w in &res.workers {
+                        lines.push(format!(
+                            "- `{}` [{} | {}ms]",
+                            w.worker_id,
+                            w.status.as_str(),
+                            w.elapsed_ms
+                        ));
+                    }
+                    (lines.join("\n"), res.winner_id.is_none())
+                }
+                Err(e) => (format!("swarm_race failed: {e}"), true),
+            }
+        }
+        _ => ("Unknown swarm tool.".to_string(), true),
     }
 }
 
@@ -1587,6 +2005,9 @@ async fn run_activate_skill(
 async fn run_search_skills(
     registry: Option<&Arc<dyn SkillRegistry>>,
     cfg: Option<&SkillsConfig>,
+    interaction: Option<&Arc<dyn InteractionHandler>>,
+    sink: &Arc<dyn EventSink>,
+    hitl_wait_ms: Option<&mut u64>,
     args: &Value,
 ) -> (String, bool) {
     let (Some(reg), Some(skills_cfg)) = (registry, cfg) else {
@@ -1595,6 +2016,55 @@ async fn run_search_skills(
     let Some(query) = args.get("query").and_then(Value::as_str) else {
         return ("Missing required `query` argument.".to_string(), true);
     };
+    match skills_cfg.remote_search {
+        SkillRemoteSearchPolicy::Off => {
+            return (
+                "Remote skill search is disabled by skills.remote_search = \"off\".".to_string(),
+                true,
+            );
+        }
+        SkillRemoteSearchPolicy::Ask => {
+            let Some(handler) = interaction else {
+                return (
+                    "Remote skill search denied: no HITL interaction handler available."
+                        .to_string(),
+                    true,
+                );
+            };
+            sink.flush().await;
+            let req = PermissionRequest {
+                tool_name: SEARCH_SKILLS_TOOL_NAME.to_string(),
+                action_summary: format!("Search remote skill registries for `{query}`"),
+                detail: Some(
+                    "Checks configured trusted_orgs and enabled community registries.".to_string(),
+                ),
+                tier: RiskTier::Tier2,
+                session_pattern: None,
+            };
+            let w0 = Instant::now();
+            let decision = handler.confirm_action(req).await;
+            if let Some(acc) = hitl_wait_ms {
+                *acc = acc.saturating_add(w0.elapsed().as_millis() as u64);
+            }
+            match decision {
+                Ok(PermissionDecision::AllowOnce)
+                | Ok(PermissionDecision::AllowSessionPattern(_)) => {}
+                Ok(PermissionDecision::Deny) => {
+                    return ("Remote skill search was denied by user.".to_string(), true);
+                }
+                Ok(PermissionDecision::DenyWithReason(reason)) => {
+                    return (
+                        format!("Remote skill search was denied by user: {reason}"),
+                        true,
+                    );
+                }
+                Err(e) => {
+                    return (format!("Remote skill search prompt failed: {e}"), true);
+                }
+            }
+        }
+        SkillRemoteSearchPolicy::Auto | SkillRemoteSearchPolicy::Manual => {}
+    }
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)

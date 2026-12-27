@@ -246,6 +246,7 @@ async fn full_master_agent_delegate_scout_verify_repair_lifecycle() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let result = engine
@@ -343,6 +344,7 @@ async fn single_file_task_skips_scout_and_chat_preserves_session_history() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let mut history = Vec::new();
@@ -456,6 +458,7 @@ async fn rate_limited_provider_uses_fallback_once() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let res = engine
@@ -567,6 +570,7 @@ async fn prefix_stability_keeps_system_snapshot_and_tools_byte_identical_across_
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let mut history = Vec::new();
@@ -682,6 +686,7 @@ async fn anti_thrashing_escalates_on_repeated_error_signature() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let result = engine
@@ -747,6 +752,7 @@ async fn hard_budget_circuit_breaker_halts_run() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let result = engine

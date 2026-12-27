@@ -3,6 +3,7 @@ pub mod frontmatter;
 pub mod installer;
 pub mod registry;
 pub mod scanner;
+pub mod trigger;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,10 @@ pub use frontmatter::{
 pub use installer::{StagedSkill, remove_installed_skill};
 pub use registry::{DefaultSkillRegistry, DownloadedSkill, SkillRegistry};
 pub use scanner::SkillSecurityScanner;
+pub use trigger::{
+    SkillTriggerDecision, SkillTriggerEngine, detect_verifier_error_domain,
+    find_covering_local_skill,
+};
 
 #[derive(Debug, Error)]
 pub enum SkillError {

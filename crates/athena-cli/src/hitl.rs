@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use athena_core::{CoreError, InteractionHandler};
 use athena_types::{
-    BudgetKind, PermissionDecision, PermissionRequest, PlanDecision, RiskTier, SkillRiskLevel,
-    SkillTrustCard, UserAnswer, UserQuestion,
+    BudgetKind, ExtensionTrustCard, PermissionDecision, PermissionRequest, PlanDecision, RiskTier,
+    SkillRiskLevel, SkillTrustCard, UserAnswer, UserQuestion,
 };
 
 use crate::stdin_broker::StdinBroker;
@@ -141,6 +141,79 @@ impl InteractionHandler for CliInteractionHandler {
             }
         }
         println!("├─ [y] Install pinned skill");
+        println!("│  [n] Deny & discard staging dir");
+        println!("│  [e] Deny & explain why");
+        loop {
+            let choice = self.read_line("└─ Choice [y/n/e]: ").await?.to_lowercase();
+            match choice.as_str() {
+                "y" | "yes" => return Ok(PermissionDecision::AllowOnce),
+                "n" | "no" | "" => return Ok(PermissionDecision::Deny),
+                "e" | "explain" => {
+                    let reason = self.read_line("   Reason: ").await?;
+                    return if reason.is_empty() {
+                        Ok(PermissionDecision::Deny)
+                    } else {
+                        Ok(PermissionDecision::DenyWithReason(reason))
+                    };
+                }
+                _ => println!("   Please enter y, n, or e."),
+            }
+        }
+    }
+
+    async fn confirm_extension_install(
+        &self,
+        card: ExtensionTrustCard,
+    ) -> Result<PermissionDecision, CoreError> {
+        let badge = if card.trusted {
+            "[trusted]"
+        } else {
+            "[community]"
+        };
+        let risk = match card.risk_level {
+            SkillRiskLevel::Low => "LOW",
+            SkillRiskLevel::Medium => "MEDIUM",
+            SkillRiskLevel::High => "HIGH (!)",
+        };
+        println!("\n┌─ Extension Install Trust Card {badge}");
+        println!(
+            "│ Ext:     {} v{} (`{}` · {})",
+            card.name,
+            card.version,
+            card.id,
+            card.format.as_str()
+        );
+        println!("│ Source:  {}", card.source);
+        if let Some(sha) = &card.commit_sha {
+            println!("│ Commit:  {sha}");
+        }
+        println!("│ Risk:    {risk}");
+        println!(
+            "│ Context: ~{} est. tokens | Components: {}",
+            card.est_context_tokens,
+            if card.components_summary.is_empty() {
+                "none".to_string()
+            } else {
+                card.components_summary.join(", ")
+            }
+        );
+        if !card.permissions.is_empty() {
+            println!(
+                "│ Perms:   fs={:?} net={:?} env={:?}",
+                card.permissions.filesystem, card.permissions.network, card.permissions.env
+            );
+        }
+        if !card.findings.is_empty() {
+            println!("│ Security Scanner Findings ({}):", card.findings.len());
+            for f in &card.findings {
+                let loc = f
+                    .line
+                    .map(|l| format!("{}:{l}", f.file))
+                    .unwrap_or_else(|| f.file.clone());
+                println!("│   ! [{}] {loc} — {}", f.rule, f.detail);
+            }
+        }
+        println!("├─ [y] Install extension");
         println!("│  [n] Deny & discard staging dir");
         println!("│  [e] Deny & explain why");
         loop {

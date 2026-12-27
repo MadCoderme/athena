@@ -21,6 +21,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     }
 
     let chip_bar_h: u16 = if !app.composer.chips.is_empty() { 1 } else { 0 };
+    let swarm_bar_h: u16 = u16::from(app.active_swarm.as_ref().is_some_and(|s| s.active));
     let status_bar_h: u16 = u16::from(
         app.is_busy
             || app.btw_in_flight
@@ -34,11 +35,11 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),                                  // Header
-            Constraint::Min(3),                                     // Transcript
-            Constraint::Length(hitl_h + status_bar_h + chip_bar_h), // Docked HITL / status / chips
-            Constraint::Length(composer_h),                         // Always-live composer
-            Constraint::Length(1),                                  // Keybind footer
+            Constraint::Length(3),                                                // Header
+            Constraint::Min(3),                                                   // Transcript
+            Constraint::Length(hitl_h + swarm_bar_h + status_bar_h + chip_bar_h), // Docked zone
+            Constraint::Length(composer_h), // Always-live composer
+            Constraint::Length(1),          // Keybind footer
         ])
         .split(area);
 
@@ -50,6 +51,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
         app,
         theme,
         hitl_h,
+        swarm_bar_h,
         status_bar_h,
         chip_bar_h,
     );
@@ -59,6 +61,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     // Floating autocomplete popup anchored directly above the composer/docked zone.
     if app.pending_hitl.is_none()
         && app.resume_overlay.is_none()
+        && app.ext_overlay.is_none()
         && let Some(ref popup) = app.popup
         && !popup.items.is_empty()
     {
@@ -68,6 +71,13 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     // Centered `/resume` overlay picker.
     if let Some(ref picker) = app.resume_overlay {
         render_resume_overlay(frame, area, picker, theme);
+    }
+
+    // Centered `/ext` extension browser overlay (hidden while a docked HITL card is active).
+    if app.pending_hitl.is_none()
+        && let Some(ref ext_state) = app.ext_overlay
+    {
+        render_ext_overlay(frame, area, ext_state, theme);
     }
 }
 
@@ -490,6 +500,9 @@ fn docked_hitl_height(app: &TuiApp, term_h: u16) -> u16 {
             }
         }
         PendingHitlRequest::SkillInstall { card, .. } => (6 + card.findings.len().min(3)) as u16,
+        PendingHitlRequest::ExtensionInstall { card, .. } => {
+            (7 + card.findings.len().min(3)) as u16
+        }
         PendingHitlRequest::AskUser { req, .. } => {
             (4 + req.options.len() + usize::from(req.allow_freeform)).min(10) as u16
         }
@@ -501,12 +514,14 @@ fn docked_hitl_height(app: &TuiApp, term_h: u16) -> u16 {
     desired.min(max_h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_docked_zone(
     frame: &mut Frame,
     area: Rect,
     app: &TuiApp,
     theme: &Theme,
     hitl_h: u16,
+    swarm_h: u16,
     status_h: u16,
     chip_h: u16,
 ) {
@@ -514,6 +529,7 @@ fn render_docked_zone(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(hitl_h),
+            Constraint::Length(swarm_h),
             Constraint::Length(status_h),
             Constraint::Length(chip_h),
         ])
@@ -523,6 +539,60 @@ fn render_docked_zone(
         && hitl_h > 0
     {
         render_hitl_card(frame, parts[0], pending, app, theme);
+    }
+
+    if swarm_h > 0
+        && let Some(ref swarm) = app.active_swarm
+    {
+        let spin = SPINNER[app.spinner_frame % SPINNER.len()];
+        let mut spans = vec![Span::styled(
+            format!(" ⚡ swarm [{}]  ", swarm.workers.len()),
+            theme.warning().add_modifier(Modifier::BOLD),
+        )];
+        for (i, w) in swarm.workers.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", theme.muted()));
+            }
+            let detail = match w.status {
+                athena_types::SwarmWorkerStatus::Running => {
+                    format!(
+                        "{}({} {spin} step {}/{})",
+                        w.worker_id, w.label, w.step, w.max_steps
+                    )
+                }
+                athena_types::SwarmWorkerStatus::Succeeded => {
+                    format!(
+                        "{}({} ✓ {:.1}s)",
+                        w.worker_id,
+                        w.label,
+                        w.elapsed_ms as f64 / 1000.0
+                    )
+                }
+                athena_types::SwarmWorkerStatus::Failed => {
+                    format!(
+                        "{}({} ✗ {:.1}s)",
+                        w.worker_id,
+                        w.label,
+                        w.elapsed_ms as f64 / 1000.0
+                    )
+                }
+                athena_types::SwarmWorkerStatus::Cancelled => {
+                    format!("{}({} ⊘)", w.worker_id, w.label)
+                }
+            };
+            let st = match w.status {
+                athena_types::SwarmWorkerStatus::Succeeded => theme.success(),
+                athena_types::SwarmWorkerStatus::Failed => theme.error(),
+                athena_types::SwarmWorkerStatus::Cancelled => theme.muted(),
+                athena_types::SwarmWorkerStatus::Running => theme.text(),
+            };
+            spans.push(Span::styled(detail, st));
+        }
+        spans.push(Span::styled(
+            format!("  |${:.3}", swarm.total_cost_usd()),
+            theme.accent_bold(),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
     }
 
     if status_h > 0 {
@@ -554,7 +624,7 @@ fn render_docked_zone(
         } else {
             Line::default()
         };
-        frame.render_widget(Paragraph::new(line), parts[1]);
+        frame.render_widget(Paragraph::new(line), parts[2]);
     }
 
     if chip_h > 0 && !app.composer.chips.is_empty() {
@@ -573,7 +643,7 @@ fn render_docked_zone(
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled("(Alt+Bksp remove)", theme.muted()));
-        frame.render_widget(Paragraph::new(Line::from(spans)), parts[2]);
+        frame.render_widget(Paragraph::new(Line::from(spans)), parts[3]);
     }
 }
 
@@ -638,6 +708,58 @@ fn render_hitl_card(
                 theme.warning(),
             )));
             (" Skill Trust Card ", theme.error(), lines)
+        }
+        PendingHitlRequest::ExtensionInstall { card, .. } => {
+            let sha = card
+                .commit_sha
+                .as_deref()
+                .map(|s| &s[..s.len().min(8)])
+                .unwrap_or("local");
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{} v{} ", card.name, card.version),
+                        theme.accent_bold(),
+                    ),
+                    Span::styled(
+                        format!("({} · {} @ {sha})", card.format.as_str(), card.source),
+                        theme.muted(),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    format!(
+                        "risk: {} | ~{}t | {}",
+                        card.risk_level.as_str().to_uppercase(),
+                        card.est_context_tokens,
+                        if card.components_summary.is_empty() {
+                            "none".to_string()
+                        } else {
+                            card.components_summary.join(", ")
+                        }
+                    ),
+                    theme.muted(),
+                )),
+            ];
+            if !card.permissions.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "perms: fs={:?} net={:?} env={:?}",
+                        card.permissions.filesystem, card.permissions.network, card.permissions.env
+                    ),
+                    theme.warning(),
+                )));
+            }
+            for f in card.findings.iter().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!("! [{}] {}", f.rule, f.detail),
+                    theme.error(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "[y] Install extension   [n] Deny   [e] Explain",
+                theme.warning(),
+            )));
+            (" Extension Trust Card ", theme.error(), lines)
         }
         PendingHitlRequest::AskUser { req, .. } => {
             let mut lines = vec![Line::from(Span::styled(
@@ -940,6 +1062,129 @@ fn render_resume_overlay(
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+fn render_ext_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    state: &crate::tui::ext_overlay::ExtBrowserState,
+    theme: &Theme,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 112);
+    let h = area.height.saturating_sub(6).clamp(10, 20);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    let title = if state.filter.is_empty() {
+        " Extensions (↑/↓ · Enter toggle/install · type to filter · Esc close) ".to_string()
+    } else {
+        format!(" Extensions · filter: {} ", state.filter)
+    };
+    let indices = state.filtered_indices();
+    let max_list_rows = h.saturating_sub(6) as usize;
+    let mut lines = Vec::new();
+    if indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no matching extensions)",
+            theme.muted(),
+        )));
+    } else {
+        let half = max_list_rows / 2;
+        let start = state
+            .selected
+            .saturating_sub(half)
+            .min(indices.len().saturating_sub(max_list_rows));
+        let end = (start + max_list_rows).min(indices.len());
+        for (vis_i, &idx) in indices[start..end].iter().enumerate() {
+            let item = &state.items[idx];
+            let is_sel = start + vis_i == state.selected;
+            let cursor = if is_sel { "❯" } else { " " };
+            let badge = match &item.kind {
+                crate::tui::ext_overlay::ExtBrowserEntryKind::Installed {
+                    enabled, linked, ..
+                } => {
+                    let on = if *enabled { "on" } else { "off" };
+                    if *linked {
+                        format!("[{on}·link]")
+                    } else {
+                        format!("[{on}]")
+                    }
+                }
+                crate::tui::ext_overlay::ExtBrowserEntryKind::Catalog { .. } => {
+                    "[catalog]".to_string()
+                }
+            };
+            let row = format!(
+                "{cursor} {:<22} {:<10} ~{:<4}t {}",
+                item.id, badge, item.est_context_tokens, item.description
+            );
+            let st = if is_sel {
+                theme.accent_bold().bg(theme.select_bg)
+            } else {
+                theme.text()
+            };
+            lines.push(Line::from(Span::styled(row, st)));
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(w.saturating_sub(2) as usize),
+        theme.muted(),
+    )));
+    if let Some(sel) = state.selected_item() {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", sel.name), theme.accent_bold()),
+            Span::styled(
+                format!(
+                    "· {} · ~{} est. tokens",
+                    if sel.components.is_empty() {
+                        "none".to_string()
+                    } else {
+                        sel.components.join(", ")
+                    },
+                    sel.est_context_tokens
+                ),
+                theme.muted(),
+            ),
+        ]));
+        if let Some(ref card) = sel.trust_card {
+            let sha = card
+                .commit_sha
+                .as_deref()
+                .map(|s| &s[..s.len().min(8)])
+                .unwrap_or("local");
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " risk: {} | sha: {sha} | findings: {} | fs={:?} net={:?} env={:?}",
+                    card.risk_level.as_str().to_uppercase(),
+                    card.findings.len(),
+                    card.permissions.filesystem,
+                    card.permissions.network,
+                    card.permissions.env
+                ),
+                if card.risk_level == athena_types::SkillRiskLevel::High {
+                    theme.error()
+                } else {
+                    theme.muted()
+                },
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!(" source: {} (Enter fetches & scans Trust Card)", sel.source),
+                theme.muted(),
+            )));
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .style(Style::default().bg(theme.overlay_bg))
+        .title(Span::styled(title, theme.brand_bold()));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1320,142 @@ mod tests {
         assert!(wide.contains("╭─ ts"), "got:\n{wide}");
         assert!(wide.contains("diff src/app.ts"), "got:\n{wide}");
         assert!(wide.contains("Permission Required"), "got:\n{wide}");
+    }
+
+    #[test]
+    fn ext_overlay_and_extension_trust_card_render_cleanly() {
+        use crate::tui::ext_overlay::{ExtBrowserEntryKind, ExtBrowserItem, ExtBrowserState};
+        use athena_types::{
+            ExtensionPermissions, ExtensionSourceFormat, ExtensionTrustCard, SkillRiskLevel,
+        };
+
+        let mut app = make_app();
+        app.ext_overlay = Some(ExtBrowserState {
+            items: vec![ExtBrowserItem {
+                id: "stripe-toolkit".into(),
+                name: "Stripe Toolkit".into(),
+                description: "Webhook verification & CLI helpers".into(),
+                source: "github:example/stripe-toolkit".into(),
+                kind: ExtBrowserEntryKind::Installed {
+                    enabled: true,
+                    linked: false,
+                },
+                trust_card: Some(ExtensionTrustCard {
+                    id: "stripe-toolkit".into(),
+                    name: "Stripe Toolkit".into(),
+                    version: "0.2.0".into(),
+                    description: "Webhook helpers".into(),
+                    source: "github:example/stripe-toolkit".into(),
+                    format: ExtensionSourceFormat::AthenaExt,
+                    commit_sha: Some("deadbeef1234".into()),
+                    trusted: true,
+                    permissions: ExtensionPermissions {
+                        filesystem: vec!["read:workspace".into()],
+                        network: vec!["api.stripe.com".into()],
+                        env: vec!["STRIPE_WEBHOOK_SECRET".into()],
+                    },
+                    components_summary: vec!["1 skill(s)".into(), "1 tool(s)".into()],
+                    est_context_tokens: 110,
+                    risk_level: SkillRiskLevel::Medium,
+                    findings: Vec::new(),
+                }),
+                est_context_tokens: 110,
+                components: vec!["1 skill(s)".into(), "1 tool(s)".into()],
+            }],
+            filter: String::new(),
+            selected: 0,
+        });
+        let overlay_screen = render_to_string(&mut app, 110, 30);
+        assert!(
+            overlay_screen.contains("Extensions"),
+            "got:\n{overlay_screen}"
+        );
+        assert!(
+            overlay_screen.contains("stripe-toolkit"),
+            "got:\n{overlay_screen}"
+        );
+        assert!(
+            overlay_screen.contains("~110 est. tokens"),
+            "got:\n{overlay_screen}"
+        );
+
+        let (tx, _rx) = oneshot::channel();
+        app.pending_hitl = Some(PendingHitlRequest::ExtensionInstall {
+            card: ExtensionTrustCard {
+                id: "demo-ext".into(),
+                name: "Demo Ext".into(),
+                version: "1.0.0".into(),
+                description: "Demo".into(),
+                source: "./demo".into(),
+                format: ExtensionSourceFormat::AthenaExt,
+                commit_sha: None,
+                trusted: false,
+                permissions: ExtensionPermissions::default(),
+                components_summary: vec!["1 tool(s)".into()],
+                est_context_tokens: 60,
+                risk_level: SkillRiskLevel::Low,
+                findings: Vec::new(),
+            },
+            reply: tx,
+        });
+
+        let card_screen = render_to_string(&mut app, 110, 30);
+        assert!(
+            card_screen.contains("Extension Trust Card"),
+            "got:\n{card_screen}"
+        );
+        assert!(card_screen.contains("Demo Ext"), "got:\n{card_screen}");
+    }
+
+    #[test]
+    fn swarm_activity_bar_renders_above_composer() {
+        use crate::tui::app::{ActiveSwarmState, SwarmWorkerDisplay};
+        use athena_types::SwarmWorkerStatus;
+
+        let mut app = make_app();
+        app.active_swarm = Some(ActiveSwarmState {
+            topology: "map".into(),
+            active: true,
+            workers: vec![
+                SwarmWorkerDisplay {
+                    worker_id: "w1".into(),
+                    label: "routes".into(),
+                    status: SwarmWorkerStatus::Succeeded,
+                    step: 5,
+                    max_steps: 15,
+                    tokens: 2000,
+                    cost_usd: 0.015,
+                    elapsed_ms: 6200,
+                },
+                SwarmWorkerDisplay {
+                    worker_id: "w2".into(),
+                    label: "queue".into(),
+                    status: SwarmWorkerStatus::Running,
+                    step: 4,
+                    max_steps: 15,
+                    tokens: 1800,
+                    cost_usd: 0.012,
+                    elapsed_ms: 4100,
+                },
+                SwarmWorkerDisplay {
+                    worker_id: "w3".into(),
+                    label: "tests".into(),
+                    status: SwarmWorkerStatus::Succeeded,
+                    step: 4,
+                    max_steps: 15,
+                    tokens: 1600,
+                    cost_usd: 0.015,
+                    elapsed_ms: 5800,
+                },
+            ],
+        });
+
+        let screen = render_to_string(&mut app, 110, 26);
+        assert!(screen.contains("⚡"), "got:\n{screen}");
+        assert!(screen.contains("swarm [3]"), "got:\n{screen}");
+        assert!(screen.contains("w1(routes ✓ 6.2s)"), "got:\n{screen}");
+        assert!(screen.contains("step 4/15"), "got:\n{screen}");
+        assert!(screen.contains("w3(tests ✓ 5.8s)"), "got:\n{screen}");
+        assert!(screen.contains("|$0.042"), "got:\n{screen}");
     }
 }

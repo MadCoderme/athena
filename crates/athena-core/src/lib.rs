@@ -7,8 +7,11 @@ pub mod events;
 pub mod graph;
 pub mod hitl;
 pub mod loop_runner;
+pub mod memory;
 pub mod minify;
+pub mod self_heal;
 pub mod session;
+pub mod swarm;
 pub mod turn_control;
 pub mod verifier;
 
@@ -35,8 +38,19 @@ pub use loop_runner::{
     DELEGATE_SCOUT_TOOL_NAME, SCOUT_ALLOWED_TOOLS, SCOUT_MAX_OUTPUT_TOKENS, SCOUT_MAX_STEPS,
     ScoutDelegateConfig,
 };
+pub use memory::{
+    LessonExtractor, LessonStore, MAX_INJECTED_LESSON_TOKENS, MAX_INJECTED_LESSONS,
+    crystallize_learned_skill, decay_and_prune, format_lessons_section, select_relevant_lessons,
+};
 pub use minify::minify_tool_output;
+pub use self_heal::{
+    HealDiagnosis, SelfHealController, VerifierFailureClass, classify_verifier_failure,
+};
 pub use session::SessionStore;
+pub use swarm::{
+    SharedSwarmBudget, SwarmContext, SwarmMapResult, SwarmOrchestrator, SwarmRaceResult,
+    WorkerOutcome, validate_disjoint_ownership,
+};
 pub use turn_control::{SteerKind, TurnControl, TurnHandle};
 pub use verifier::{
     ALREADY_VERIFIED_MARKER, AutoVerifierHook, TurnVerificationTracker, VerifierHook,

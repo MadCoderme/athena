@@ -61,9 +61,22 @@ keep_recent_turns = 2                    # Preserve last N raw turns after check
 
 [skills]
 auto_discover_project_rules = true       # Scan AGENTS.md, CLAUDE.md, GEMINI.md, .cursor/rules/*.mdc, etc.
+remote_search = "auto"                   # "auto" | "ask" | "manual" | "off"
 trusted_orgs = ["anthropics/skills", "openai/skills", "google/skills"]
 allow_community_registries = true        # Always marked [community] & security-scanned before approval
 allow_skill_scripts = "ask"              # "ask" (default, Tier-2 HITL) | "deny"
+
+[sandbox]
+provider = "auto"                        # "auto" | "os" | "docker" | "podman"
+default_network = false                  # Network disabled by default in experiment sandboxes
+timeout_secs = 45
+memory_mb = 512
+
+[swarm]
+enabled = true
+max_concurrency = 3
+max_swarm_cost_usd = 2.00                # Shared atomic budget across ALL workers
+default_worker_steps = 15
 
 [hitl]
 write_policy = "default"                 # "default" (auto on worktree, ask on local) | "auto" | "ask"
@@ -83,3 +96,12 @@ use_verify_llm_triage = false            # Route verifier errors directly to act
 # output = 15.0
 # cache_read = 0.30
 # cache_write = 3.75
+
+# Optional external ACP subagents (invoked via delegate_acp).
+# [subagents.copilot]
+# kind = "acp"
+# command = "copilot"
+# args = ["--acp", "--stdio"]
+# mode = "code"
+# model = "claude-sonnet-4"
+# thought_level = "medium"

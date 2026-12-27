@@ -523,6 +523,69 @@ impl EventRenderer {
                     let _ = writeln!(out, "  {msg}");
                 }
             }
+            AgentEvent::SwarmStarted {
+                topology,
+                worker_ids,
+            } => {
+                self.spinner_label = None;
+                self.close_stream_line(out);
+                let msg = format!(
+                    "⚡ swarm({topology}) started [{}]: {}",
+                    worker_ids.len(),
+                    worker_ids.join(", ")
+                );
+                if ansi {
+                    let _ = writeln!(out, "\x1b[36m  {msg}\x1b[0m");
+                } else {
+                    let _ = writeln!(out, "  {msg}");
+                }
+            }
+            AgentEvent::SwarmWorkerUpdated {
+                worker_id,
+                label,
+                status,
+                step,
+                max_steps,
+                cost_usd,
+                elapsed_ms,
+                ..
+            } => {
+                if status != &athena_types::SwarmWorkerStatus::Running || self.verbose {
+                    let mark = match status {
+                        athena_types::SwarmWorkerStatus::Running => "⠋",
+                        athena_types::SwarmWorkerStatus::Succeeded => "✓",
+                        athena_types::SwarmWorkerStatus::Failed => "✗",
+                        athena_types::SwarmWorkerStatus::Cancelled => "⊘",
+                    };
+                    let msg = format!(
+                        "    {worker_id}({label} {mark} step {step}/{max_steps} {:.1}s ${cost_usd:.3})",
+                        *elapsed_ms as f64 / 1000.0
+                    );
+                    if ansi {
+                        let _ = writeln!(out, "\x1b[2m{msg}\x1b[0m");
+                    } else {
+                        let _ = writeln!(out, "{msg}");
+                    }
+                }
+            }
+            AgentEvent::SwarmMerged {
+                conflicts,
+                passed,
+                summary,
+            } => {
+                let mark = if *passed { "✓" } else { "✗" };
+                let conflict_note = if conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (conflicts: {})", conflicts.join(", "))
+                };
+                if ansi {
+                    let c = if *passed { "\x1b[32m" } else { "\x1b[31m" };
+                    let _ = writeln!(out, "  {c}{mark}\x1b[0m swarm: {summary}{conflict_note}");
+                } else {
+                    let _ = writeln!(out, "  {mark} swarm: {summary}{conflict_note}");
+                }
+            }
             AgentEvent::RunCompleted {
                 status,
                 summary,

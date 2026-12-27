@@ -203,6 +203,7 @@ async fn auto_413_recovery_compacts_history_and_retries_once_successfully() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let mut history = vec![
@@ -378,6 +379,7 @@ async fn v4_1_network_drop_exhausting_retries_triggers_fallback_provider() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let backend = Arc::new(LocalBackend::new(dir.path()).expect("backend"));

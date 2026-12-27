@@ -1,0 +1,26 @@
+package athena:plugin@0.1.0;
+
+interface tool {
+    record tool-spec {
+        name: string,
+        description: string,
+        schema-json: string,
+        is-read-only: bool,
+    }
+
+    record host-context {
+        workspace-root: string,
+    }
+
+    record tool-output {
+        content: string,
+        is-error: bool,
+    }
+
+    describe: func() -> tool-spec;
+    execute: func(ctx: host-context, args-json: string) -> result<tool-output, string>;
+}
+
+world tool-plugin {
+    export tool;
+}

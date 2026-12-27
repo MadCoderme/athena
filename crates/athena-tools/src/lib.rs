@@ -7,6 +7,7 @@ pub mod list_dir;
 pub mod path_jail;
 pub mod read_blob;
 pub mod read_file;
+pub mod sandbox;
 pub mod search;
 pub mod sensitive;
 pub mod write_file;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use athena_types::{CommandOutput, ProposedDiff, ToolDefinition};
+use athena_types::{CommandOutput, ProposedDiff, SandboxConfig, ToolDefinition};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -33,6 +34,9 @@ pub use list_dir::{ListDirTool, build_workspace_snapshot};
 pub use path_jail::{display_rel_path, resolve_safe_path};
 pub use read_blob::{ReadBlobTool, validate_blob_id};
 pub use read_file::ReadFileTool;
+pub use sandbox::{
+    SandboxDiffTool, SandboxDiscardTool, SandboxForkTool, SandboxPromoteTool, SandboxRunTool,
+};
 pub use search::SearchTool;
 pub use sensitive::{
     DEFAULT_IGNORED_DIRS, is_ignored_dir_name, is_sensitive_path, sensitive_block_message,
@@ -104,6 +108,7 @@ pub struct ToolContext {
     pub runtime: Arc<dyn ToolRuntime>,
     pub blob_dir: Option<PathBuf>,
     pub files_seen: FileHashMap,
+    pub sandbox_config: SandboxConfig,
 }
 
 impl ToolContext {
@@ -112,7 +117,13 @@ impl ToolContext {
             runtime,
             blob_dir: None,
             files_seen: Arc::new(Mutex::new(HashMap::new())),
+            sandbox_config: SandboxConfig::default(),
         }
+    }
+
+    pub fn with_sandbox_config(mut self, cfg: SandboxConfig) -> Self {
+        self.sandbox_config = cfg;
+        self
     }
 
     pub fn with_blob_dir(mut self, blob_dir: impl Into<PathBuf>) -> Self {
@@ -394,7 +405,7 @@ pub trait ToolPlugin: Send + Sync {
     ) -> Result<ToolOutput, ToolError>;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn ToolPlugin>>,
 }
@@ -415,6 +426,11 @@ impl ToolRegistry {
         reg.register(Arc::new(AstOutlineTool));
         reg.register(Arc::new(ReadSymbolTool));
         reg.register(Arc::new(AstRepoMapTool));
+        reg.register(Arc::new(SandboxRunTool));
+        reg.register(Arc::new(SandboxForkTool));
+        reg.register(Arc::new(SandboxDiffTool));
+        reg.register(Arc::new(SandboxPromoteTool));
+        reg.register(Arc::new(SandboxDiscardTool));
         reg
     }
 

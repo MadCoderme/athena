@@ -179,3 +179,274 @@ fn deny_discards_staging_and_approve_commits_with_pinned_sha() {
     assert!(removed.is_some());
     assert!(!skills_root.join("safe-demo").exists());
 }
+
+#[test]
+fn frontmatter_parses_tags_formats_and_commits_tags() {
+    use athena_skills::parse_frontmatter_str;
+
+    let fm_inline =
+        parse_frontmatter_str("---\nname: a\ntags: [expo, \"react-native\", 'eas']\n---\nbody");
+    assert_eq!(fm_inline.tags, vec!["expo", "react-native", "eas"]);
+
+    let fm_csv = parse_frontmatter_str("---\nname: b\ntags: stripe, webhooks, Stripe\n---\nbody");
+    assert_eq!(fm_csv.tags, vec!["stripe", "webhooks"]);
+
+    let fm_list = parse_frontmatter_str(
+        "---\nname: c\ntags:\n  - terraform\n  - 'iac'\n  - \"hcl\"\n---\nbody",
+    );
+    assert_eq!(fm_list.tags, vec!["terraform", "iac", "hcl"]);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill_dir = dir.path().join(".athena/skills/expo-helper");
+    fs::create_dir_all(&skill_dir).expect("mkdir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: expo-helper\ndescription: Mobile helper.\ntags: [expo, eas-build]\n---\n\nBODY_SENTINEL\n",
+    )
+    .expect("write skill");
+
+    let mgr = SkillManager::discover_with_roots(dir.path(), &[], true);
+    assert_eq!(mgr.skills.len(), 1);
+    assert_eq!(mgr.skills[0].tags, vec!["expo", "eas-build"]);
+    let pinned = mgr.pinned_prefix_section();
+    assert!(pinned.contains("expo-helper"));
+    assert!(!pinned.contains("BODY_SENTINEL"));
+
+    // Verify StagedSkill::commit preserves tags.
+    let mut files = BTreeMap::new();
+    files.insert(
+        "SKILL.md".to_string(),
+        "---\nname: tagged-demo\ndescription: Tagged.\ntags: [prisma, orm]\n---\nBody.\n"
+            .to_string(),
+    );
+    let staged = StagedSkill::prepare(DownloadedSkill {
+        repo: "anthropics/skills".into(),
+        skill_path: "skills/tagged-demo".into(),
+        commit_sha: "cafebabe".into(),
+        trusted: true,
+        files,
+    })
+    .expect("prepare");
+    assert_eq!(staged.tags, vec!["prisma", "orm"]);
+    let committed = staged.commit(&dir.path().join("out")).expect("commit");
+    assert_eq!(committed.tags, vec!["prisma", "orm"]);
+}
+
+#[test]
+fn trigger_engine_returns_none_for_general_coding_prompts() {
+    use athena_skills::{SkillTriggerDecision, SkillTriggerEngine};
+    use athena_types::SkillsConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = SkillsConfig::default();
+
+    for prompt in [
+        "write a function to sort a vector of integers",
+        "fix the off-by-one bug in src/parser.rs",
+        "add a GET /users endpoint returning JSON",
+        "refactor duplicate validation helpers into utils.ts",
+    ] {
+        let dec = SkillTriggerEngine::evaluate_prompt(prompt, dir.path(), &[], &cfg);
+        assert_eq!(dec, SkillTriggerDecision::None, "prompt={prompt}");
+    }
+}
+
+#[test]
+fn trigger_engine_activates_local_skill_and_suppresses_remote_gap() {
+    use athena_skills::{SkillTriggerDecision, SkillTriggerEngine};
+    use athena_types::SkillsConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill_dir = dir.path().join(".athena/skills/expo-eas-guide");
+    fs::create_dir_all(&skill_dir).expect("mkdir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: expo-eas-guide\ndescription: Build iOS and Android binaries cleanly.\ntags: [expo, eas]\n---\nBody.\n",
+    )
+    .expect("write");
+
+    let mgr = SkillManager::discover_with_roots(dir.path(), &[], true);
+    let cfg = SkillsConfig::default();
+    let dec = SkillTriggerEngine::evaluate_prompt(
+        "fix my failing eas build for expo app",
+        dir.path(),
+        &mgr.skills,
+        &cfg,
+    );
+    match dec {
+        SkillTriggerDecision::ActivateLocal {
+            skill_id,
+            score,
+            hint,
+        } => {
+            assert_eq!(skill_id, "expo-eas-guide");
+            assert!(score >= 6);
+            assert_eq!(
+                hint,
+                "[skill-hint: installed skill 'expo-eas-guide' matches this task; call activate_skill(\"expo-eas-guide\").]"
+            );
+        }
+        other => panic!("expected ActivateLocal, got {other:?}"),
+    }
+}
+
+#[test]
+fn trigger_engine_emits_domain_gap_and_respects_remote_search_policy() {
+    use athena_skills::{SkillTriggerDecision, SkillTriggerEngine};
+    use athena_types::{SkillRemoteSearchPolicy, SkillsConfig};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auto_cfg = SkillsConfig::default();
+
+    let dec_stripe = SkillTriggerEngine::evaluate_prompt(
+        "implement Stripe webhook signature verification",
+        dir.path(),
+        &[],
+        &auto_cfg,
+    );
+    assert_eq!(
+        dec_stripe,
+        SkillTriggerDecision::DomainGap {
+            domain: "stripe",
+            hint: "[skill-hint: specialized domain 'stripe' has no installed skill; call search_skills(\"stripe\") if specialized guidance is needed.]".to_string(),
+        }
+    );
+
+    let dec_tf = SkillTriggerEngine::evaluate_prompt(
+        "create a terraform module for VPC networking",
+        dir.path(),
+        &[],
+        &auto_cfg,
+    );
+    assert!(matches!(
+        dec_tf,
+        SkillTriggerDecision::DomainGap {
+            domain: "terraform",
+            ..
+        }
+    ));
+
+    let ask_cfg = SkillsConfig {
+        remote_search: SkillRemoteSearchPolicy::Ask,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SkillTriggerEngine::evaluate_prompt("configure terraform state", dir.path(), &[], &ask_cfg),
+        SkillTriggerDecision::DomainGap {
+            domain: "terraform",
+            ..
+        }
+    ));
+
+    for policy in [
+        SkillRemoteSearchPolicy::Off,
+        SkillRemoteSearchPolicy::Manual,
+    ] {
+        let cfg = SkillsConfig {
+            remote_search: policy,
+            ..Default::default()
+        };
+        assert_eq!(
+            SkillTriggerEngine::evaluate_prompt("configure terraform state", dir.path(), &[], &cfg),
+            SkillTriggerDecision::None,
+            "policy={policy:?}"
+        );
+    }
+}
+
+#[test]
+fn trigger_engine_uses_workspace_manifests_for_secondary_keywords() {
+    use athena_skills::{SkillTriggerDecision, SkillTriggerEngine};
+    use athena_types::SkillsConfig;
+
+    let empty_dir = tempfile::tempdir().expect("tempdir");
+    let cfg = SkillsConfig::default();
+
+    // Secondary keyword alone without manifest signal should not trigger.
+    assert_eq!(
+        SkillTriggerEngine::evaluate_prompt(
+            "add a webhook retry handler for billing",
+            empty_dir.path(),
+            &[],
+            &cfg
+        ),
+        SkillTriggerDecision::None
+    );
+
+    // Same prompt inside a workspace whose package.json depends on `stripe` triggers DomainGap.
+    let stripe_dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        stripe_dir.path().join("package.json"),
+        r#"{ "dependencies": { "stripe": "^17.0.0" } }"#,
+    )
+    .expect("write pkg");
+    assert!(matches!(
+        SkillTriggerEngine::evaluate_prompt(
+            "add a webhook retry handler for billing",
+            stripe_dir.path(),
+            &[],
+            &cfg
+        ),
+        SkillTriggerDecision::DomainGap {
+            domain: "stripe",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn detect_verifier_error_domain_maps_known_tools_and_ignores_generic() {
+    use athena_skills::detect_verifier_error_domain;
+
+    assert_eq!(
+        detect_verifier_error_domain("npx expo-doctor", "1 check failed"),
+        Some("expo-eas")
+    );
+    assert_eq!(
+        detect_verifier_error_domain(
+            "npm test",
+            "Error P1001: Can't reach database server at localhost:5432"
+        ),
+        Some("prisma")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("npx playwright test", "Timeout waiting for locator"),
+        Some("playwright")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("npx vitest run", "AssertionError: expected 1 to be 2"),
+        Some("vitest")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("npm run check", "src/a.ts(1,1): error TS2322: Type string"),
+        Some("typescript")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("cargo check", "error[E0308]: mismatched types"),
+        Some("rust")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("pytest -q", "1 failed"),
+        Some("python")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("terraform validate", "Error: Unsupported block"),
+        Some("terraform")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("docker compose up", "build failed"),
+        Some("docker")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("cargo tauri build", "bundle error"),
+        Some("tauri")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("stripe listen", "signature error"),
+        Some("stripe")
+    );
+    assert_eq!(
+        detect_verifier_error_domain("mock-verify", "assertion failed"),
+        None
+    );
+}

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 athena-types.workspace = true
+athena-sandbox.workspace = true
 async-trait.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true

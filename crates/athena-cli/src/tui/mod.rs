@@ -1,5 +1,6 @@
 pub mod app;
 pub mod composer;
+pub mod ext_overlay;
 pub mod markdown;
 pub mod popup;
 pub mod theme;
@@ -259,7 +260,8 @@ pub async fn run_tui_chat(
             .draw(|f| ui::draw(f, &mut app, &theme))
             .map_err(|e| format!("draw failed: {e}"))?;
 
-        let animate = app.is_busy || app.btw_in_flight;
+        let animate =
+            app.is_busy || app.btw_in_flight || app.active_swarm.as_ref().is_some_and(|s| s.active);
         tokio::select! {
             _ = tick.tick(), if animate => {
                 app.tick_spinner();
@@ -355,7 +357,7 @@ pub async fn run_tui_chat(
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         app.status_toast = None;
 
-                        // 1) Centered `/resume` overlay picker takes top priority.
+                        // 1) Centered `/resume` or `/ext` overlay pickers take top priority.
                         if app.resume_overlay.is_some() {
                             if let Some(mut picker) = app.resume_overlay.take() {
                                 match picker.handle_key(key.code, key.modifiers) {
@@ -369,6 +371,66 @@ pub async fn run_tui_chat(
                                             conversation_history = hist;
                                             app.session_usage = usage;
                                         }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if app.ext_overlay.is_some() {
+                            if let Some(mut ext_state) = app.ext_overlay.take() {
+                                match ext_state.handle_key(key.code, key.modifiers) {
+                                    crate::tui::ext_overlay::ExtBrowserAction::Continue => {
+                                        app.ext_overlay = Some(ext_state);
+                                    }
+                                    crate::tui::ext_overlay::ExtBrowserAction::Close => {}
+                                    crate::tui::ext_overlay::ExtBrowserAction::ToggleInstalled {
+                                        id,
+                                        new_enabled,
+                                    } => {
+                                        let roots = crate::ext_cmd::extension_roots_for_workspace(
+                                            backend.root(),
+                                        );
+                                        match athena_ext::set_extension_enabled(
+                                            &id,
+                                            new_enabled,
+                                            &roots,
+                                        ) {
+                                            Ok(true) => {
+                                                app.push_notice(
+                                                    format!(
+                                                        "Extension `{id}` {} (reloaded for next turn).",
+                                                        if new_enabled {
+                                                            "enabled"
+                                                        } else {
+                                                            "disabled"
+                                                        }
+                                                    ),
+                                                    NoticeLevel::Info,
+                                                );
+                                                let mgr = athena_ext::ExtensionManager::discover(
+                                                    backend.root(),
+                                                );
+                                                app.ext_overlay = Some(
+                                                    crate::tui::ext_overlay::ExtBrowserState::from_manager(&mgr),
+                                                );
+                                            }
+                                            _ => app.push_notice(
+                                                format!(
+                                                    "Could not toggle `{id}` (missing metadata record)."
+                                                ),
+                                                NoticeLevel::Warn,
+                                            ),
+                                        }
+                                    }
+                                    crate::tui::ext_overlay::ExtBrowserAction::InstallSource {
+                                        source,
+                                    } => {
+                                        app.push_notice(
+                                            format!(
+                                                "Run `athena ext install {source}` to fetch, security-scan, and install."
+                                            ),
+                                            NoticeLevel::Info,
+                                        );
                                     }
                                 }
                             }
@@ -534,7 +596,7 @@ pub async fn run_tui_chat(
                                 app.refresh_popup();
                             }
                             (KeyCode::Enter, _) => {
-                                let (text, chips) = app.composer.take_submission();
+                                let (mut text, chips) = app.composer.take_submission();
                                 app.popup = None;
                                 if text.is_empty() && chips.is_empty() {
                                     continue;
@@ -561,9 +623,22 @@ pub async fn run_tui_chat(
                                 )
                                 .await
                                 {
+                                    let mut fallthrough_prompt = false;
                                     match cmd_outcome {
                                         CommandOutcome::Handled => {}
+                                        CommandOutcome::RunPrompt(expanded) => {
+                                            text = expanded;
+                                            fallthrough_prompt = true;
+                                        }
                                         CommandOutcome::Quit => should_quit = true,
+                                        CommandOutcome::OpenExtBrowser => {
+                                            let mgr = athena_ext::ExtensionManager::discover(
+                                                backend.root(),
+                                            );
+                                            app.ext_overlay = Some(
+                                                crate::tui::ext_overlay::ExtBrowserState::from_manager(&mgr),
+                                            );
+                                        }
                                         CommandOutcome::OpenSetup => {
                                             drop(reader);
                                             restore_terminal_raw();
@@ -607,7 +682,9 @@ pub async fn run_tui_chat(
                                             }
                                         }
                                     }
-                                    continue;
+                                    if !fallthrough_prompt {
+                                        continue;
+                                    }
                                 }
 
                                 // While busy, normal text queues mid-run steering guidance!
@@ -623,16 +700,23 @@ pub async fn run_tui_chat(
                                 app.start_turn(&text, &chips);
 
                                 let secrets = DotEnvSecretResolver::load(backend.root());
-                                let tools = Arc::new(ToolRegistry::with_defaults());
-                                let verifier = Arc::new(AutoVerifierHook::new(
-                                    config.verifiers.clone(),
-                                    config.context.max_tool_output_chars,
-                                ));
                                 let interaction: Arc<dyn athena_core::InteractionHandler> = if yes {
                                     Arc::new(athena_core::AutoPolicyHandler::allow_all_safe())
                                 } else {
                                     Arc::new(TuiInteractionHandler::new(hitl_tx.clone()))
                                 };
+                                let mut tools_reg = ToolRegistry::with_defaults();
+                                if !config.subagents.is_empty() {
+                                    tools_reg.register(Arc::new(athena_acp::AcpDelegateTool::new(
+                                        config.subagents.clone(),
+                                        Arc::clone(&interaction),
+                                    )));
+                                }
+                                let tools = Arc::new(tools_reg);
+                                let verifier = Arc::new(AutoVerifierHook::new(
+                                    config.verifiers.clone(),
+                                    config.context.max_tool_output_chars,
+                                ));
                                 let engine = match WorkflowEngine::from_config(
                                     config.clone(),
                                     &secrets,
@@ -854,6 +938,21 @@ fn handle_hitl_shortcut_key(app: &mut TuiApp, key: KeyEvent) -> Option<String> {
                 app.pending_hitl = Some(PendingHitlRequest::SkillInstall { card, reply });
             }
         },
+        PendingHitlRequest::ExtensionInstall { card, reply } => match key.code {
+            KeyCode::Char('y' | 'Y') => {
+                let _ = reply.send(PermissionDecision::AllowOnce);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                let _ = reply.send(PermissionDecision::Deny);
+            }
+            KeyCode::Char('e' | 'E') => {
+                app.hitl_input_mode = HitlInputMode::ExplainReason;
+                app.pending_hitl = Some(PendingHitlRequest::ExtensionInstall { card, reply });
+            }
+            _ => {
+                app.pending_hitl = Some(PendingHitlRequest::ExtensionInstall { card, reply });
+            }
+        },
         PendingHitlRequest::AskUser { req, reply } => match key.code {
             KeyCode::Up => {
                 if !req.options.is_empty() {
@@ -978,7 +1077,8 @@ fn submit_hitl_text(app: &mut TuiApp, text: String) {
     };
     match (mode, pending) {
         (HitlInputMode::ExplainReason, PendingHitlRequest::Permission { reply, .. })
-        | (HitlInputMode::ExplainReason, PendingHitlRequest::SkillInstall { reply, .. }) => {
+        | (HitlInputMode::ExplainReason, PendingHitlRequest::SkillInstall { reply, .. })
+        | (HitlInputMode::ExplainReason, PendingHitlRequest::ExtensionInstall { reply, .. }) => {
             if text.is_empty() {
                 let _ = reply.send(PermissionDecision::Deny);
             } else {
@@ -1000,9 +1100,11 @@ fn submit_hitl_text(app: &mut TuiApp, text: String) {
 
 enum CommandOutcome {
     Handled,
+    RunPrompt(String),
     Quit,
     OpenSetup,
     OpenResumePicker,
+    OpenExtBrowser,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1057,6 +1159,224 @@ async fn handle_submitted_command(
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/exit" | "/quit" => Some(CommandOutcome::Quit),
+        "/ext" => Some(CommandOutcome::OpenExtBrowser),
+        "/memory" => {
+            let sub = parts.next().unwrap_or("list");
+            let rest = text
+                .strip_prefix("/memory")
+                .unwrap_or("")
+                .trim()
+                .strip_prefix(sub)
+                .unwrap_or("")
+                .trim();
+            match sub {
+                "list" => {
+                    let all = athena_core::LessonStore::load_all(backend.root());
+                    if all.is_empty() {
+                        app.push_notice("No learned lessons recorded yet.", NoticeLevel::Info);
+                    } else {
+                        let lines: Vec<String> = all
+                            .iter()
+                            .map(|l| {
+                                let scope = match l.scope {
+                                    athena_types::LessonScope::Project => "proj",
+                                    athena_types::LessonScope::Global => "glob",
+                                };
+                                format!(
+                                    "  {} [{scope}] ({:.0}% conf, {}x) — {}",
+                                    l.id,
+                                    l.confidence * 100.0,
+                                    l.times_applied,
+                                    l.rule
+                                )
+                            })
+                            .collect();
+                        app.push_notice(
+                            format!("Lessons ({}):\n{}", all.len(), lines.join("\n")),
+                            NoticeLevel::Info,
+                        );
+                    }
+                }
+                "add" => {
+                    if rest.is_empty() {
+                        app.push_notice("Usage: /memory add <rule>", NoticeLevel::Warn);
+                    } else {
+                        match athena_core::LessonStore::add_lesson(
+                            backend.root(),
+                            athena_types::LessonScope::Project,
+                            rest,
+                            Vec::new(),
+                            "user-added",
+                        ) {
+                            Ok(entry) => app.push_notice(
+                                format!("Added lesson `{}`: {}", entry.id, entry.rule),
+                                NoticeLevel::Info,
+                            ),
+                            Err(e) => app.push_notice(format!("Error: {e}"), NoticeLevel::Error),
+                        }
+                    }
+                }
+                "delete" => {
+                    if rest.is_empty() {
+                        app.push_notice("Usage: /memory delete <id>", NoticeLevel::Warn);
+                    } else {
+                        match athena_core::LessonStore::delete_lesson(backend.root(), rest) {
+                            Ok(true) => app.push_notice(
+                                format!("Deleted lesson `{rest}`."),
+                                NoticeLevel::Info,
+                            ),
+                            Ok(false) => app.push_notice(
+                                format!("Lesson `{rest}` not found."),
+                                NoticeLevel::Warn,
+                            ),
+                            Err(e) => app.push_notice(format!("Error: {e}"), NoticeLevel::Error),
+                        }
+                    }
+                }
+                "clear" => match athena_core::LessonStore::clear_project(backend.root()) {
+                    Ok(n) => app.push_notice(
+                        format!("Cleared {n} project lesson(s)."),
+                        NoticeLevel::Info,
+                    ),
+                    Err(e) => app.push_notice(format!("Error: {e}"), NoticeLevel::Error),
+                },
+                "promote" => {
+                    if rest.is_empty() {
+                        app.push_notice("Usage: /memory promote <id>", NoticeLevel::Warn);
+                    } else {
+                        match athena_core::LessonStore::promote_to_global(backend.root(), rest) {
+                            Ok(Some(entry)) => app.push_notice(
+                                format!("Promoted `{}` to global memory.", entry.id),
+                                NoticeLevel::Info,
+                            ),
+                            Ok(None) => app.push_notice(
+                                format!("Project lesson `{rest}` not found."),
+                                NoticeLevel::Warn,
+                            ),
+                            Err(e) => app.push_notice(format!("Error: {e}"), NoticeLevel::Error),
+                        }
+                    }
+                }
+                other => app.push_notice(
+                    format!(
+                        "Unknown /memory subcommand `{other}`. Use list | add | delete | clear | promote."
+                    ),
+                    NoticeLevel::Warn,
+                ),
+            }
+            Some(CommandOutcome::Handled)
+        }
+        "/remember" => {
+            let slug = parts.next().unwrap_or("");
+            let body = text
+                .strip_prefix("/remember")
+                .unwrap_or("")
+                .trim()
+                .strip_prefix(slug)
+                .unwrap_or("")
+                .trim();
+            if slug.is_empty() || body.is_empty() {
+                app.push_notice("Usage: /remember <slug> <instructions>", NoticeLevel::Warn);
+            } else {
+                match athena_core::crystallize_learned_skill(backend.root(), slug, body) {
+                    Ok(path) => app.push_notice(
+                        format!("Saved procedural skill at {}", path.display()),
+                        NoticeLevel::Info,
+                    ),
+                    Err(e) => app.push_notice(format!("Error: {e}"), NoticeLevel::Error),
+                }
+            }
+            Some(CommandOutcome::Handled)
+        }
+        "/sandbox" => {
+            let mgr = athena_sandbox::SandboxManager::new(backend.root());
+            match parts.next().unwrap_or("list") {
+                "list" => {
+                    let list = mgr.list();
+                    let header = format!(
+                        "Sandbox config: provider={} network={} timeout={}s mem={}MB",
+                        config.sandbox.provider.as_str(),
+                        config.sandbox.default_network,
+                        config.sandbox.timeout_secs,
+                        config.sandbox.memory_mb
+                    );
+                    if list.is_empty() {
+                        app.push_notice(
+                            format!("{header} — no active worktree sandboxes."),
+                            NoticeLevel::Info,
+                        );
+                    } else {
+                        let mut lines = vec![format!("{header} — {} active:", list.len())];
+                        for sb in list {
+                            let lbl = sb.label.as_deref().unwrap_or("-");
+                            let sha = sb
+                                .base_commit
+                                .as_deref()
+                                .map(|s| &s[..s.len().min(8)])
+                                .unwrap_or("-");
+                            lines.push(format!("  {}  {lbl}  @{sha}", sb.id));
+                        }
+                        app.push_notice(lines.join("\n"), NoticeLevel::Info);
+                    }
+                }
+                "diff" | "inspect" => {
+                    if let Some(id) = parts.next() {
+                        match mgr.diff(id) {
+                            Ok(diff) if diff.trim().is_empty() => {
+                                app.push_notice(
+                                    format!("Sandbox `{id}` has no uncommitted changes."),
+                                    NoticeLevel::Info,
+                                );
+                            }
+                            Ok(diff) => app.transcript.push(TranscriptEntry::Diff {
+                                path: format!("sandbox:{id}"),
+                                unified_diff: diff,
+                                added: 0,
+                                removed: 0,
+                            }),
+                            Err(e) => app.push_notice(
+                                format!("sandbox diff error: {e}"),
+                                NoticeLevel::Error,
+                            ),
+                        }
+                    } else {
+                        app.push_notice("Usage: /sandbox diff <id>", NoticeLevel::Warn);
+                    }
+                }
+                "discard" => {
+                    if let Some(id) = parts.next() {
+                        match mgr.discard(id) {
+                            Ok(()) => app.push_notice(
+                                format!("Discarded sandbox `{id}`."),
+                                NoticeLevel::Info,
+                            ),
+                            Err(e) => app.push_notice(
+                                format!("sandbox discard error: {e}"),
+                                NoticeLevel::Error,
+                            ),
+                        }
+                    } else {
+                        app.push_notice("Usage: /sandbox discard <id>", NoticeLevel::Warn);
+                    }
+                }
+                "clean" => {
+                    let removed = mgr.clean_all();
+                    app.push_notice(
+                        format!("Cleaned {removed} active sandbox(es)."),
+                        NoticeLevel::Info,
+                    );
+                }
+                other => {
+                    app.push_notice(
+                        format!(
+                            "Unknown /sandbox subcommand `{other}`. Use list | diff <id> | discard <id> | clean."
+                        ),
+                        NoticeLevel::Warn,
+                    );
+                }
+            }
+            Some(CommandOutcome::Handled)
+        }
         "/plan" => {
             app.plan_mode = !app.plan_mode;
             app.push_notice(
@@ -1329,11 +1649,26 @@ async fn handle_submitted_command(
             Some(CommandOutcome::Handled)
         }
         _ => {
-            app.push_notice(
-                format!("Unknown command `{cmd}`. Type / for autocomplete."),
-                NoticeLevel::Warn,
-            );
-            Some(CommandOutcome::Handled)
+            let ext_slug = cmd.trim_start_matches('/');
+            let matched = athena_ext::ExtensionManager::discover(backend.root())
+                .slash_commands()
+                .into_iter()
+                .find(|c| c.name.eq_ignore_ascii_case(ext_slug));
+            if let Some(ext_cmd) = matched {
+                let rest = text.strip_prefix(cmd).unwrap_or("").trim();
+                let expanded = if rest.is_empty() {
+                    ext_cmd.prompt
+                } else {
+                    format!("{}\n\n{rest}", ext_cmd.prompt)
+                };
+                Some(CommandOutcome::RunPrompt(expanded))
+            } else {
+                app.push_notice(
+                    format!("Unknown command `{cmd}`. Type / for autocomplete."),
+                    NoticeLevel::Warn,
+                );
+                Some(CommandOutcome::Handled)
+            }
         }
     }
 }

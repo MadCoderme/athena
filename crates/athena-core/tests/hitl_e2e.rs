@@ -272,6 +272,7 @@ fn make_engine(
         plan_mode,
         files_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     }
 }
 

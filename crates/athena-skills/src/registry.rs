@@ -206,6 +206,9 @@ impl SkillRegistry for DefaultSkillRegistry {
         limit: usize,
         cfg: &SkillsConfig,
     ) -> Result<Vec<SkillSearchCandidate>, SkillError> {
+        if cfg.remote_search == athena_types::SkillRemoteSearchPolicy::Off {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, 25);
         let q_lower = query.trim().to_lowercase();
         let mut results = Vec::new();

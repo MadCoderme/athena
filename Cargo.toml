@@ -5,9 +5,14 @@ members = [
     "crates/athena-providers",
     "crates/athena-tools",
     "crates/athena-skills",
+    "crates/athena-plugin-sdk",
+    "crates/athena-ext",
+    "crates/athena-sandbox",
     "crates/athena-core",
+    "crates/athena-acp",
     "crates/athena-bench",
     "crates/athena-cli",
+    "examples/rust-tool-plugin",
 ]
 
 [workspace.package]
@@ -21,7 +26,11 @@ athena-types = { path = "crates/athena-types" }
 athena-providers = { path = "crates/athena-providers" }
 athena-tools = { path = "crates/athena-tools" }
 athena-skills = { path = "crates/athena-skills" }
+athena-plugin-sdk = { path = "crates/athena-plugin-sdk" }
+athena-ext = { path = "crates/athena-ext" }
+athena-sandbox = { path = "crates/athena-sandbox" }
 athena-core = { path = "crates/athena-core" }
+athena-acp = { path = "crates/athena-acp" }
 athena-bench = { path = "crates/athena-bench" }
 
 async-trait = "0.1"
@@ -55,6 +64,9 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
 uuid = { version = "1", features = ["v4", "serde"] }
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "component-model", "runtime", "std"] }
+wasmtime-wasi = "29"
+wat = "1"
 
 [profile.release]
 opt-level = 3

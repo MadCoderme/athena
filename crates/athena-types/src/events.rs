@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::BackendKind;
+use crate::swarm::SwarmWorkerStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionSummary {
@@ -240,6 +241,25 @@ pub enum AgentEvent {
         current: String,
         limit: String,
     },
+    SwarmStarted {
+        topology: String,
+        worker_ids: Vec<String>,
+    },
+    SwarmWorkerUpdated {
+        worker_id: String,
+        label: String,
+        status: SwarmWorkerStatus,
+        step: usize,
+        max_steps: usize,
+        tokens: u64,
+        cost_usd: f64,
+        elapsed_ms: u64,
+    },
+    SwarmMerged {
+        conflicts: Vec<String>,
+        passed: bool,
+        summary: String,
+    },
     RunCompleted {
         status: RunStatus,
         summary: String,
@@ -361,6 +381,25 @@ mod tests {
                 kind: BudgetKind::StepLimit,
                 current: "30".into(),
                 limit: "30".into(),
+            },
+            AgentEvent::SwarmStarted {
+                topology: "map".into(),
+                worker_ids: vec!["w1".into(), "w2".into()],
+            },
+            AgentEvent::SwarmWorkerUpdated {
+                worker_id: "w1".into(),
+                label: "routes".into(),
+                status: SwarmWorkerStatus::Running,
+                step: 4,
+                max_steps: 15,
+                tokens: 1200,
+                cost_usd: 0.012,
+                elapsed_ms: 4200,
+            },
+            AgentEvent::SwarmMerged {
+                conflicts: vec![],
+                passed: true,
+                summary: "Merged 2 workers cleanly.".into(),
             },
             AgentEvent::RunCompleted {
                 status: RunStatus::Succeeded,

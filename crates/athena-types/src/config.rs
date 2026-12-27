@@ -89,9 +89,32 @@ pub struct AthenaConfig {
     pub context: ContextConfig,
     pub verifiers: VerifierConfig,
     pub skills: SkillsConfig,
+    pub sandbox: crate::sandbox::SandboxConfig,
+    pub swarm: crate::swarm::SwarmConfig,
     pub hitl: HitlConfig,
     pub cli: CliConfig,
     pub pricing: BTreeMap<String, ModelPricing>,
+    pub subagents: BTreeMap<String, AcpSubagentConfig>,
+}
+
+fn default_acp_kind() -> String {
+    "acp".to_string()
+}
+
+/// Configuration for an external ACP subagent under `[subagents.<name>]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpSubagentConfig {
+    #[serde(default = "default_acp_kind")]
+    pub kind: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -468,10 +491,21 @@ pub enum SkillScriptPolicy {
     Deny,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillRemoteSearchPolicy {
+    #[default]
+    Auto,
+    Ask,
+    Manual,
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SkillsConfig {
     pub auto_discover_project_rules: bool,
+    pub remote_search: SkillRemoteSearchPolicy,
     pub trusted_orgs: Vec<String>,
     pub allow_community_registries: bool,
     pub allow_skill_scripts: SkillScriptPolicy,
@@ -481,6 +515,7 @@ impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
             auto_discover_project_rules: true,
+            remote_search: SkillRemoteSearchPolicy::Auto,
             trusted_orgs: vec![
                 "anthropics/skills".to_string(),
                 "openai/skills".to_string(),

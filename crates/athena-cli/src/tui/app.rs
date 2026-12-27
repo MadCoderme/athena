@@ -4,13 +4,15 @@ use std::time::Instant;
 use async_trait::async_trait;
 use athena_core::{CoreError, InteractionHandler};
 use athena_types::{
-    AgentEvent, BudgetKind, ModelRole, PermissionDecision, PermissionRequest, PlanDecision,
-    RunStatus, SessionUsage, SkillTrustCard, UserAnswer, UserQuestion,
+    AgentEvent, BudgetKind, ExtensionTrustCard, ModelRole, PermissionDecision, PermissionRequest,
+    PlanDecision, RunStatus, SessionUsage, SkillTrustCard, SwarmWorkerStatus, UserAnswer,
+    UserQuestion,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::resume::ResumePickerState;
 use crate::tui::composer::{Composer, ContextChip, TriggerKind};
+use crate::tui::ext_overlay::ExtBrowserState;
 use crate::tui::popup::{PopupState, WorkspaceIndex};
 
 /// Incoming HITL request emitted from `TuiInteractionHandler` over an unbounded channel.
@@ -21,6 +23,10 @@ pub enum PendingHitlRequest {
     },
     SkillInstall {
         card: SkillTrustCard,
+        reply: oneshot::Sender<PermissionDecision>,
+    },
+    ExtensionInstall {
+        card: ExtensionTrustCard,
         reply: oneshot::Sender<PermissionDecision>,
     },
     AskUser {
@@ -72,6 +78,17 @@ impl InteractionHandler for TuiInteractionHandler {
         let _ = self
             .tx
             .send(PendingHitlRequest::SkillInstall { card, reply });
+        Ok(rx.await.unwrap_or(PermissionDecision::Deny))
+    }
+
+    async fn confirm_extension_install(
+        &self,
+        card: ExtensionTrustCard,
+    ) -> Result<PermissionDecision, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(PendingHitlRequest::ExtensionInstall { card, reply });
         Ok(rx.await.unwrap_or(PermissionDecision::Deny))
     }
 
@@ -196,6 +213,33 @@ pub enum HitlInputMode {
     FreeformAnswer,
 }
 
+/// Live display state for one worker in the compact TUI swarm bar.
+#[derive(Debug, Clone)]
+pub struct SwarmWorkerDisplay {
+    pub worker_id: String,
+    pub label: String,
+    pub status: SwarmWorkerStatus,
+    pub step: usize,
+    pub max_steps: usize,
+    pub tokens: u64,
+    pub cost_usd: f64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSwarmState {
+    #[allow(dead_code)]
+    pub topology: String,
+    pub active: bool,
+    pub workers: Vec<SwarmWorkerDisplay>,
+}
+
+impl ActiveSwarmState {
+    pub fn total_cost_usd(&self) -> f64 {
+        self.workers.iter().map(|w| w.cost_usd).sum()
+    }
+}
+
 /// Pure UI state for the Athena V6 interactive TUI cockpit.
 pub struct TuiApp {
     pub version: String,
@@ -240,6 +284,8 @@ pub struct TuiApp {
     pub hitl_plan_scroll: usize,
 
     pub resume_overlay: Option<ResumePickerState>,
+    pub ext_overlay: Option<ExtBrowserState>,
+    pub active_swarm: Option<ActiveSwarmState>,
     pub status_toast: Option<(String, NoticeLevel)>,
 }
 
@@ -293,6 +339,8 @@ impl TuiApp {
             hitl_selected_option: 0,
             hitl_plan_scroll: 0,
             resume_overlay: None,
+            ext_overlay: None,
+            active_swarm: None,
             status_toast: None,
         }
     }
@@ -321,6 +369,7 @@ impl TuiApp {
     pub fn finish_turn(&mut self) {
         self.is_busy = false;
         self.queued_steer = None;
+        self.active_swarm = None;
         self.spinner_label.clear();
     }
 
@@ -584,6 +633,91 @@ impl TuiApp {
                     BudgetKind::CostLimit => format!("▲ cost limit reached ({current} / {limit})"),
                 };
                 self.push_notice(msg, NoticeLevel::Warn);
+            }
+            AgentEvent::SwarmStarted {
+                topology,
+                worker_ids,
+            } => {
+                let workers = worker_ids
+                    .into_iter()
+                    .map(|id| SwarmWorkerDisplay {
+                        label: id.clone(),
+                        worker_id: id,
+                        status: SwarmWorkerStatus::Running,
+                        step: 0,
+                        max_steps: 15,
+                        tokens: 0,
+                        cost_usd: 0.0,
+                        elapsed_ms: 0,
+                    })
+                    .collect();
+                self.active_swarm = Some(ActiveSwarmState {
+                    topology,
+                    active: true,
+                    workers,
+                });
+            }
+            AgentEvent::SwarmWorkerUpdated {
+                worker_id,
+                label,
+                status,
+                step,
+                max_steps,
+                tokens,
+                cost_usd,
+                elapsed_ms,
+            } => {
+                let state = self.active_swarm.get_or_insert_with(|| ActiveSwarmState {
+                    topology: "swarm".to_string(),
+                    active: true,
+                    workers: Vec::new(),
+                });
+                if let Some(w) = state.workers.iter_mut().find(|w| w.worker_id == worker_id) {
+                    w.label = label;
+                    w.status = status;
+                    w.step = step;
+                    w.max_steps = max_steps;
+                    w.tokens = tokens;
+                    w.cost_usd = cost_usd;
+                    w.elapsed_ms = elapsed_ms;
+                } else {
+                    state.workers.push(SwarmWorkerDisplay {
+                        worker_id,
+                        label,
+                        status,
+                        step,
+                        max_steps,
+                        tokens,
+                        cost_usd,
+                        elapsed_ms,
+                    });
+                }
+            }
+            AgentEvent::SwarmMerged {
+                conflicts,
+                passed,
+                summary,
+            } => {
+                if let Some(ref mut s) = self.active_swarm {
+                    s.active = false;
+                }
+                let lvl = if passed {
+                    NoticeLevel::Info
+                } else {
+                    NoticeLevel::Warn
+                };
+                let suffix = if conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (conflicts: {})", conflicts.join(", "))
+                };
+                self.push_notice(
+                    format!(
+                        "{} swarm: {summary}{suffix}",
+                        if passed { "✓" } else { "✗" }
+                    ),
+                    lvl,
+                );
             }
             AgentEvent::RunCompleted {
                 status,

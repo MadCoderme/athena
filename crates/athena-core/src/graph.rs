@@ -1,17 +1,24 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use athena_ext::{ExtensionManager, HookRunner};
 use athena_providers::{
     ChatRequest, PricingTable, ProviderAdapter, ProviderEvent, ProviderRegistry,
 };
-use athena_skills::{DefaultSkillRegistry, SkillManager, SkillRegistry};
+use athena_skills::{
+    DefaultSkillRegistry, SkillManager, SkillRegistry, SkillTriggerEngine, StagedSkill,
+    default_user_skill_roots, detect_verifier_error_domain, find_covering_local_skill,
+};
 use athena_tools::{FileHashMap, ToolContext, ToolRegistry};
 use athena_types::{
     AgentEvent, AthenaConfig, BackendKind, GraphNode, Message, ModelConfig, ModelRole,
-    PlanDecision, RunStatus, SecretResolver, SessionUsage, TokenUsage, UserInput,
+    PermissionDecision, PermissionRequest, PlanDecision, RiskTier, RunStatus, RunTelemetryRecord,
+    SecretResolver, SessionUsage, SkillRemoteSearchPolicy, TokenUsage, UserInput,
 };
+use chrono::Utc;
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -25,7 +32,12 @@ use crate::context_resolver::{ContextResolver, format_resolved_contexts};
 use crate::events::EventSink;
 use crate::hitl::{AutoPolicyHandler, InteractionHandler, SessionAllowlist};
 use crate::loop_runner::{NodeLoopParams, NodeOutcome, ScoutDelegateConfig, run_node_loop};
+use crate::memory::{
+    LessonExtractor, LessonStore, format_lessons_section, select_relevant_lessons,
+};
+use crate::self_heal::{SelfHealController, classify_verifier_failure};
 use crate::session::SessionStore;
+use crate::swarm::SwarmContext;
 use crate::turn_control::TurnControl;
 use crate::verifier::{TurnVerificationTracker, VerifierHook};
 
@@ -64,9 +76,15 @@ pub struct WorkflowEngine {
     pub plan_mode: bool,
     pub files_seen: FileHashMap,
     pub last_verifier_errors: Arc<Mutex<Option<String>>>,
+    pub hook_runner: Arc<HookRunner>,
 }
 
 impl WorkflowEngine {
+    pub fn with_hook_runner(mut self, hook_runner: Arc<HookRunner>) -> Self {
+        self.hook_runner = hook_runner;
+        self
+    }
+
     pub fn with_interaction(mut self, handler: Arc<dyn InteractionHandler>) -> Self {
         self.interaction = handler;
         self
@@ -166,6 +184,7 @@ impl WorkflowEngine {
             plan_mode: false,
             files_seen: Arc::new(Mutex::new(HashMap::new())),
             last_verifier_errors: Arc::new(Mutex::new(None)),
+            hook_runner: Arc::new(HookRunner::default()),
         })
     }
 
@@ -379,13 +398,28 @@ impl WorkflowEngine {
         let blob_store = BlobStore::for_session(backend.root(), &session_id);
         let tool_ctx = ToolContext::new(Arc::new(BackendToolRuntime::new(Arc::clone(&backend))))
             .with_blob_dir(blob_store.dir().to_path_buf())
-            .with_files_seen(Arc::clone(&self.files_seen));
+            .with_files_seen(Arc::clone(&self.files_seen))
+            .with_sandbox_config(self.config.sandbox.clone());
         let mut checkpoint_meta = CheckpointMetadata {
             original_goal: input.text.clone(),
             ..Default::default()
         };
-        let skill_manager =
-            AsyncMutex::new(SkillManager::discover(backend.root(), &self.config.skills));
+        let ext_mgr = ExtensionManager::discover(backend.root());
+        let mut active_tools_reg = (*self.tools).clone();
+        for ext_tool in ext_mgr.build_tools() {
+            active_tools_reg.register(ext_tool);
+        }
+        let active_tools = Arc::new(active_tools_reg);
+        let active_hooks = Arc::new(self.hook_runner.merged(&ext_mgr.build_hook_runner()));
+        let ext_verifiers = ext_mgr.verifiers();
+
+        let mut skill_roots = default_user_skill_roots();
+        skill_roots.extend(ext_mgr.enabled_skill_roots());
+        let skill_manager = AsyncMutex::new(SkillManager::discover_with_roots(
+            backend.root(),
+            &skill_roots,
+            self.config.skills.auto_discover_project_rules,
+        ));
         let allowlist = SessionAllowlist::default();
         let auto_allow_tier1 = self.config.hitl.auto_allow_tier1(backend_kind);
         // Generate the workspace snapshot + AST repo map + pinned skills catalog ONCE
@@ -431,6 +465,27 @@ impl WorkflowEngine {
                     temperature: cfg.temperature,
                     fallback: self.fallback_providers.get(&ModelRole::Scout).cloned(),
                 });
+        let swarm_ctx = self.config.swarm.enabled.then(|| {
+            Arc::new(SwarmContext::new(
+                self.config.swarm.clone(),
+                backend.root().to_path_buf(),
+                self.providers.clone(),
+                self.fallback_providers.clone(),
+                self.models.clone(),
+                self.pricing.clone(),
+                self.config.workspace.baseline_model.clone(),
+                Arc::clone(&active_tools),
+                Arc::clone(&self.context_strategy),
+                Arc::clone(&self.verifier),
+                self.config.sandbox.clone(),
+                self.config.context.prompt_cache_align,
+                self.config.context.block_duplicate_calls,
+                self.config.context.max_inline_tool_chars,
+                self.config.context.max_inline_read_file_chars,
+                self.config.context.max_batch_tool_chars,
+                Arc::clone(&sink),
+            ))
+        });
 
         let mut usage = SessionUsage::default();
         let mut node = GraphNode::Triage;
@@ -461,6 +516,8 @@ impl WorkflowEngine {
         }
         let mut seen_signatures: Vec<String> = Vec::new();
         let mut repair_cycles = 0usize;
+        let mut consecutive_verifier_failures = 0usize;
+        let mut recovery_attempted_domains: HashSet<String> = HashSet::new();
         let mut escalated = false;
         let mut last_summary = String::new();
         let mut collected_tool_notes: Vec<String> = Vec::new();
@@ -469,6 +526,32 @@ impl WorkflowEngine {
         let run_started = Instant::now();
         let mut hitl_wait_ms: u64 = 0;
         let mut verification_tracker = TurnVerificationTracker::default();
+        let mut self_heal = SelfHealController::new();
+        let mut last_failure_packet = String::new();
+
+        // Inject relevant auditable lessons (<= 5, <= 400 est. tokens) into turn `packet`
+        // AFTER the immutable pinned `prefix.md` so prompt caching stays intact.
+        let all_lessons = LessonStore::load_all(backend.root());
+        let selected_lessons = select_relevant_lessons(&all_lessons, &input.text, backend.root());
+        let lessons_section = format_lessons_section(&selected_lessons);
+        if !lessons_section.is_empty() {
+            packet.push_str(&lessons_section);
+            packet.push('\n');
+        }
+
+        // Triggers 1 & 2 (0ms offline): evaluate local skill match & specialized domain gap.
+        // Appended to `packet` (after immutable pinned `prefix.md`) to preserve prompt caching.
+        let skills_snapshot = skill_manager.lock().await.skills.clone();
+        let trigger_decision = SkillTriggerEngine::evaluate_prompt(
+            &input.text,
+            backend.root(),
+            &skills_snapshot,
+            &self.config.skills,
+        );
+        if let Some(hint) = trigger_decision.hint() {
+            packet.push_str(hint);
+            packet.push('\n');
+        }
 
         loop {
             if cancel.is_cancelled() {
@@ -513,6 +596,8 @@ impl WorkflowEngine {
                                 true,
                                 None,
                                 &tool_ctx,
+                                Arc::clone(&active_tools),
+                                Arc::clone(&active_hooks),
                                 Some(&blob_store),
                                 &mut checkpoint_meta,
                                 Some(&skill_manager),
@@ -526,6 +611,7 @@ impl WorkflowEngine {
                                 None,
                                 None,
                                 Some(&mut hitl_wait_ms),
+                                None,
                                 None,
                             ))
                             .await
@@ -591,6 +677,8 @@ impl WorkflowEngine {
                                     true,
                                     None,
                                     &tool_ctx,
+                                    Arc::clone(&active_tools),
+                                    Arc::clone(&active_hooks),
                                     Some(&blob_store),
                                     &mut checkpoint_meta,
                                     Some(&skill_manager),
@@ -604,6 +692,7 @@ impl WorkflowEngine {
                                     Some(&mut turn_control),
                                     Some(&mut collected_tool_notes),
                                     Some(&mut hitl_wait_ms),
+                                    None,
                                     None,
                                 ))
                                 .await?
@@ -718,6 +807,8 @@ impl WorkflowEngine {
                         false,
                         scout_delegate.clone(),
                         &tool_ctx,
+                        Arc::clone(&active_tools),
+                        Arc::clone(&active_hooks),
                         Some(&blob_store),
                         &mut checkpoint_meta,
                         Some(&skill_manager),
@@ -732,6 +823,7 @@ impl WorkflowEngine {
                         Some(&mut collected_tool_notes),
                         Some(&mut hitl_wait_ms),
                         Some(&mut verification_tracker),
+                        swarm_ctx.clone(),
                     ))
                     .await;
                     let outcome = match loop_res {
@@ -786,10 +878,49 @@ impl WorkflowEngine {
                 }
 
                 GraphNode::Verify => {
-                    let results = self
+                    let mut results = self
                         .verifier
                         .run_skipping(backend.as_ref(), &verification_tracker)
                         .await?;
+                    // Run any matching extension verifiers (if `when_files` is empty or matches).
+                    for ev in &ext_verifiers {
+                        let matches = ev.when_files.is_empty()
+                            || ev
+                                .when_files
+                                .iter()
+                                .any(|rel| backend.root().join(rel).exists());
+                        if !matches {
+                            continue;
+                        }
+                        if verification_tracker.is_already_verified(&ev.command) {
+                            results.push(crate::verifier::VerifierResult {
+                                command: ev.command.clone(),
+                                passed: true,
+                                error_signature: None,
+                                raw_output: String::new(),
+                                minified_output: crate::verifier::ALREADY_VERIFIED_MARKER
+                                    .to_string(),
+                            });
+                            continue;
+                        }
+                        if let Ok(out) = backend.run_command(&ev.command, None, 60).await {
+                            let combined = format!("{}\n{}", out.stdout, out.stderr);
+                            let passed = out.exit_code == 0 && !out.timed_out;
+                            let sig = if passed {
+                                None
+                            } else {
+                                Some(crate::verifier::compute_error_signature(&combined))
+                            };
+                            let (minified, _) = crate::minify::minify_tool_output(&combined, 4_000);
+                            results.push(crate::verifier::VerifierResult {
+                                command: ev.command.clone(),
+                                passed,
+                                error_signature: sig,
+                                raw_output: combined,
+                                minified_output: minified,
+                            });
+                        }
+                    }
                     let mut first_failure = None;
                     for res in results {
                         sink.emit(AgentEvent::VerifierFinished {
@@ -799,6 +930,16 @@ impl WorkflowEngine {
                             minified_output: res.minified_output.clone(),
                         })
                         .await;
+                        if !active_hooks.is_empty() {
+                            let _ = active_hooks
+                                .run_post_verify(
+                                    backend.root(),
+                                    &res.command,
+                                    res.passed,
+                                    &res.minified_output,
+                                )
+                                .await;
+                        }
                         if !res.passed && first_failure.is_none() {
                             first_failure = Some(res);
                         }
@@ -816,6 +957,7 @@ impl WorkflowEngine {
                         break;
                     };
 
+                    consecutive_verifier_failures += 1;
                     let sig = fail.error_signature.clone().unwrap_or_default();
                     checkpoint_meta.verifier_status = Some(format!("failed (`{}`)", fail.command));
                     if !sig.is_empty() && !checkpoint_meta.error_signatures.contains(&sig) {
@@ -843,6 +985,12 @@ impl WorkflowEngine {
                         "### Verification Failure\nCommand: `{}`\nSignature: `{sig}`\n\n```\n{}\n```\n",
                         fail.command, verifier_summary
                     );
+                    let failure_class = classify_verifier_failure(&fail.command, &fail.raw_output);
+                    if let Some(diag) = failure_class.format_diagnosis() {
+                        packet.push_str(&diag);
+                    }
+                    self_heal.record_error_signature(&sig);
+                    last_failure_packet = packet.clone();
                     if let Ok(mut guard) = self.last_verifier_errors.lock() {
                         *guard = Some(packet.clone());
                     }
@@ -855,6 +1003,29 @@ impl WorkflowEngine {
                             fail.command
                         );
                         break;
+                    }
+
+                    // Trigger 3: After 2 consecutive verifier failures on a tool/framework-specific
+                    // domain, attempt 1 skill-guided repair pass before escalating.
+                    if consecutive_verifier_failures >= 2
+                        && let Some(domain) =
+                            detect_verifier_error_domain(&fail.command, &fail.raw_output)
+                        && recovery_attempted_domains.insert(domain.to_string())
+                        && let Some(guidance) = self
+                            .attempt_verifier_skill_recovery(
+                                domain,
+                                &skill_manager,
+                                &sink,
+                                &mut hitl_wait_ms,
+                            )
+                            .await
+                    {
+                        packet.push_str(&format!(
+                            "\n### Skill Recovery Guidance ({domain})\n{guidance}\n"
+                        ));
+                        let _ = write_handoff_packet(backend.root(), &session_id, &packet);
+                        node = GraphNode::Repair;
+                        continue;
                     }
 
                     let repeated_sig = sig_count >= 2;
@@ -917,6 +1088,8 @@ impl WorkflowEngine {
                             true,
                             None,
                             &tool_ctx,
+                            Arc::clone(&active_tools),
+                            Arc::clone(&active_hooks),
                             Some(&blob_store),
                             &mut checkpoint_meta,
                             Some(&skill_manager),
@@ -930,6 +1103,7 @@ impl WorkflowEngine {
                             Some(&mut turn_control),
                             None,
                             Some(&mut hitl_wait_ms),
+                            None,
                             None,
                         ))
                         .await?
@@ -1003,6 +1177,8 @@ impl WorkflowEngine {
                         false,
                         scout_delegate.clone(),
                         &tool_ctx,
+                        Arc::clone(&active_tools),
+                        Arc::clone(&active_hooks),
                         Some(&blob_store),
                         &mut checkpoint_meta,
                         Some(&skill_manager),
@@ -1017,6 +1193,7 @@ impl WorkflowEngine {
                         Some(&mut collected_tool_notes),
                         Some(&mut hitl_wait_ms),
                         Some(&mut verification_tracker),
+                        swarm_ctx.clone(),
                     ))
                     .await;
                     let outcome = match loop_res {
@@ -1083,11 +1260,15 @@ impl WorkflowEngine {
                     })
                     .await;
                     let diff = backend.export_diff().await.unwrap_or_default();
-                    let esc_packet = if diff.trim().is_empty() {
+                    let mut esc_packet = if diff.trim().is_empty() {
                         packet.clone()
                     } else {
                         format!("{packet}\n### Current Diff\n```diff\n{diff}\n```\n")
                     };
+                    if let Some(pivot) = self_heal.format_pivot_diagnosis() {
+                        esc_packet.push('\n');
+                        esc_packet.push_str(&pivot);
+                    }
                     let mut state = ContextState {
                         system_prompt: "You are Athena Escalate. Previous repair attempts stalled or repeated the same error signature. Diagnose deeply and resolve the root cause cleanly.".into(),
                         repo_map: repo_map.clone(),
@@ -1105,6 +1286,8 @@ impl WorkflowEngine {
                         false,
                         scout_delegate.clone(),
                         &tool_ctx,
+                        Arc::clone(&active_tools),
+                        Arc::clone(&active_hooks),
                         Some(&blob_store),
                         &mut checkpoint_meta,
                         Some(&skill_manager),
@@ -1119,6 +1302,7 @@ impl WorkflowEngine {
                         Some(&mut collected_tool_notes),
                         Some(&mut hitl_wait_ms),
                         Some(&mut verification_tracker),
+                        swarm_ctx.clone(),
                     ))
                     .await?
                     {
@@ -1186,6 +1370,100 @@ impl WorkflowEngine {
             (run_started.elapsed().as_millis() as u64).saturating_sub(hitl_wait_ms);
         if let Some(store) = store {
             let _ = store.complete_session(&session_id, final_status, &usage);
+            if let Some(coder_cfg) = self.models.get(&ModelRole::Coder) {
+                let task_hash = short_task_hash(&input.text);
+                let language = detect_workspace_language(backend.root()).to_string();
+                let record = RunTelemetryRecord {
+                    session_id: session_id.clone(),
+                    task_hash,
+                    language,
+                    provider: coder_cfg.provider.as_str().to_string(),
+                    model: coder_cfg.model.clone(),
+                    role: if escalated {
+                        "escalate".to_string()
+                    } else {
+                        "coder".to_string()
+                    },
+                    input_tokens: usage.total.input,
+                    output_tokens: usage.total.output,
+                    cached_tokens: usage.total.cache_read,
+                    cost_usd: usage.total.cost_usd,
+                    repair_cycles,
+                    escalated,
+                    passed: final_status == RunStatus::Succeeded,
+                    duration_ms: active_duration_ms,
+                    created_at: Utc::now(),
+                };
+                let _ = store.record_run_telemetry(&record);
+            }
+        }
+        // Apply live confidence decay/boost on successful runs, and best-effort post-repair
+        // lesson extraction (ONLY after repair cycles or escalation).
+        if final_status == RunStatus::Succeeded {
+            let mut proj_lessons = LessonStore::load_project(backend.root());
+            let had_lessons = !proj_lessons.lessons.is_empty();
+            if had_lessons {
+                let applied_ids: Vec<String> =
+                    selected_lessons.iter().map(|l| l.id.clone()).collect();
+                crate::memory::decay_and_prune(&mut proj_lessons, &applied_ids);
+            }
+            let mut extracted_any = false;
+            if (repair_cycles > 0 || escalated)
+                && !last_failure_packet.is_empty()
+                && !cancel.is_cancelled()
+                && let Some((provider, model_cfg)) = self.role_pair(ModelRole::Coder)
+                && let Ok(extracted) = LessonExtractor::extract_post_repair(
+                    provider.as_ref(),
+                    &model_cfg.model,
+                    &last_failure_packet,
+                    &last_summary,
+                    cancel.clone(),
+                )
+                .await
+                && !extracted.is_empty()
+            {
+                for lesson in extracted.into_iter().take(2) {
+                    proj_lessons.lessons.push(lesson);
+                }
+                extracted_any = true;
+            }
+            if had_lessons || extracted_any {
+                let _ = LessonStore::save_project(backend.root(), &proj_lessons);
+            }
+        }
+        // Apply live confidence decay/boost on successful runs, and best-effort post-repair
+        // lesson extraction (ONLY after repair cycles or escalation).
+        if final_status == RunStatus::Succeeded {
+            let mut proj_lessons = LessonStore::load_project(backend.root());
+            let had_lessons = !proj_lessons.lessons.is_empty();
+            if had_lessons {
+                let applied_ids: Vec<String> =
+                    selected_lessons.iter().map(|l| l.id.clone()).collect();
+                crate::memory::decay_and_prune(&mut proj_lessons, &applied_ids);
+            }
+            let mut extracted_any = false;
+            if (repair_cycles > 0 || escalated)
+                && !last_failure_packet.is_empty()
+                && !cancel.is_cancelled()
+                && let Some((provider, model_cfg)) = self.role_pair(ModelRole::Coder)
+                && let Ok(extracted) = LessonExtractor::extract_post_repair(
+                    provider.as_ref(),
+                    &model_cfg.model,
+                    &last_failure_packet,
+                    &last_summary,
+                    cancel.clone(),
+                )
+                .await
+                && !extracted.is_empty()
+            {
+                for lesson in extracted.into_iter().take(2) {
+                    proj_lessons.lessons.push(lesson);
+                }
+                extracted_any = true;
+            }
+            if had_lessons || extracted_any {
+                let _ = LessonStore::save_project(backend.root(), &proj_lessons);
+            }
         }
         sink.emit(AgentEvent::RunCompleted {
             status: final_status,
@@ -1205,6 +1483,102 @@ impl WorkflowEngine {
         })
     }
 
+    async fn attempt_verifier_skill_recovery(
+        &self,
+        domain: &str,
+        skill_manager: &AsyncMutex<SkillManager>,
+        sink: &Arc<dyn EventSink>,
+        hitl_wait_ms: &mut u64,
+    ) -> Option<String> {
+        // 1. Prefer an already-installed covering local skill.
+        let local_id = {
+            let guard = skill_manager.lock().await;
+            find_covering_local_skill(domain, &guard.skills).map(|s| s.id.clone())
+        };
+        if let Some(id) = local_id {
+            let guard = skill_manager.lock().await;
+            if let Ok(body) = guard.activate_skill(&id, None) {
+                return Some(body);
+            }
+        }
+
+        // 2. Otherwise check remote skill registry respecting remote_search policy.
+        match self.config.skills.remote_search {
+            SkillRemoteSearchPolicy::Auto => {}
+            SkillRemoteSearchPolicy::Ask => {
+                sink.flush().await;
+                let req = PermissionRequest {
+                    tool_name: "search_skills".to_string(),
+                    action_summary: format!(
+                        "Search remote skill registries for verifier failure domain `{domain}`"
+                    ),
+                    detail: Some(
+                        "Repeated verifier failures detected; checks trusted_orgs and enabled community registries."
+                            .to_string(),
+                    ),
+                    tier: RiskTier::Tier2,
+                    session_pattern: None,
+                };
+                let w0 = Instant::now();
+                let decision = self.interaction.confirm_action(req).await;
+                *hitl_wait_ms = hitl_wait_ms.saturating_add(w0.elapsed().as_millis() as u64);
+                if !matches!(
+                    decision,
+                    Ok(PermissionDecision::AllowOnce)
+                        | Ok(PermissionDecision::AllowSessionPattern(_))
+                ) {
+                    return None;
+                }
+            }
+            SkillRemoteSearchPolicy::Manual | SkillRemoteSearchPolicy::Off => return None,
+        }
+
+        let mut candidates = self
+            .skill_registry
+            .search(domain, 3, &self.config.skills)
+            .await
+            .ok()?;
+        if candidates.is_empty() {
+            return None;
+        }
+        // Prefer trusted repository candidates.
+        candidates.sort_by_key(|c| !c.trusted);
+        let top = candidates.into_iter().next()?;
+
+        let downloaded = self
+            .skill_registry
+            .fetch_skill(&top.repo, &top.skill_path, &self.config.skills)
+            .await
+            .ok()?;
+        let staged = StagedSkill::prepare(downloaded).ok()?;
+
+        sink.flush().await;
+        let w0 = Instant::now();
+        let approval = self
+            .interaction
+            .confirm_skill_install(staged.trust_card.clone())
+            .await;
+        *hitl_wait_ms = hitl_wait_ms.saturating_add(w0.elapsed().as_millis() as u64);
+
+        match approval {
+            Ok(PermissionDecision::AllowOnce) | Ok(PermissionDecision::AllowSessionPattern(_)) => {
+                let target_dir = {
+                    let guard = skill_manager.lock().await;
+                    guard.install_target_dir("project").ok()?
+                };
+                let skill_id = staged.id.clone();
+                let meta = staged.commit(&target_dir).ok()?;
+                let mut guard = skill_manager.lock().await;
+                guard.register_skill(meta);
+                guard.activate_skill(&skill_id, None).ok()
+            }
+            _ => {
+                staged.discard();
+                None
+            }
+        }
+    }
+
     fn role_pair(&self, role: ModelRole) -> Option<(Arc<dyn ProviderAdapter>, &ModelConfig)> {
         let provider = self.providers.get(&role)?.clone();
         let cfg = self.models.get(&role)?;
@@ -1222,6 +1596,8 @@ impl WorkflowEngine {
         read_only_only: bool,
         scout_delegate: Option<ScoutDelegateConfig>,
         tool_ctx: &'a ToolContext,
+        tools: Arc<ToolRegistry>,
+        hook_runner: Arc<HookRunner>,
         blob_store: Option<&'a BlobStore>,
         checkpoint_meta: &'a mut CheckpointMetadata,
         skill_manager: Option<&'a AsyncMutex<SkillManager>>,
@@ -1236,6 +1612,7 @@ impl WorkflowEngine {
         progress_notes: Option<&'a mut Vec<String>>,
         hitl_wait_ms: Option<&'a mut u64>,
         verification_tracker: Option<&'a mut TurnVerificationTracker>,
+        swarm_ctx: Option<Arc<SwarmContext>>,
     ) -> NodeLoopParams<'a> {
         NodeLoopParams {
             session_id,
@@ -1248,7 +1625,7 @@ impl WorkflowEngine {
             fallback: self.fallback_providers.get(&role).cloned(),
             pricing: &self.pricing,
             baseline_model: &self.config.workspace.baseline_model,
-            tools: Arc::clone(&self.tools),
+            tools,
             read_only_only,
             tool_allowlist: None,
             scout_delegate,
@@ -1283,6 +1660,8 @@ impl WorkflowEngine {
             progress_notes,
             hitl_wait_ms,
             verification_tracker,
+            hook_runner: Some(hook_runner),
+            swarm_ctx,
         }
     }
 }
@@ -1337,6 +1716,7 @@ You are Athena, a fast, surgical AI coding agent.
 - Call `delegate_scout` when exploring unfamiliar or multi-directory codebases so the fast scout model handles search before you edit.
 - Do NOT call `search_skills` for standard/general coding tasks or when an installed skill matches. Only call `search_skills` for specialized domain/framework/tooling tasks not covered by the installed catalog.
 - Use `ask_user` when a requirement has genuinely ambiguous design choices instead of guessing.
+- For large multi-file work across disjoint paths use `swarm_map`; for stubborn bugs try `swarm_race`; for fresh-context critique use `review_diff`.
 - Never claim a requirement or test case is verified unless a test or command output in this session explicitly proved it.
 - Once typecheck and tests pass after your final edit, stop and present your concise summary immediately—do NOT run extra `git status`, `git diff`, or redundant build checks.";
 
@@ -1345,5 +1725,33 @@ fn non_empty(s: &str) -> Option<String> {
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+fn short_task_hash(task: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(task.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(12);
+    for byte in &digest[..6] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn detect_workspace_language(root: &std::path::Path) -> &'static str {
+    if root.join("Cargo.toml").exists() {
+        "rust"
+    } else if root.join("tsconfig.json").exists() || root.join("package.json").exists() {
+        "ts"
+    } else if root.join("pyproject.toml").exists()
+        || root.join("requirements.txt").exists()
+        || root.join("pytest.ini").exists()
+    {
+        "python"
+    } else if root.join("go.mod").exists() {
+        "go"
+    } else {
+        "other"
     }
 }

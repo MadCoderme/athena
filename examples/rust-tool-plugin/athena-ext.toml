@@ -1,0 +1,21 @@
+[extension]
+id = "text-stats-example"
+name = "Text Stats Example"
+version = "0.1.0"
+description = "Example Rust tool plugin computing text counts and an FNV-1a digest"
+authors = ["athena-contributors"]
+
+[permissions]
+filesystem = ["read:workspace"]
+network = []
+env = []
+
+[components]
+skills_dir = "skills"
+
+[[tools]]
+name = "text_stats"
+kind = "native_rpc"
+entry = "target/release/athena-example-tool"
+read_only = true
+description = "Compute line, word, character counts and an FNV-1a 64-bit hash for input text."

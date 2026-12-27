@@ -8,6 +8,7 @@ use std::path::Path;
 pub struct Frontmatter {
     pub name: Option<String>,
     pub description: Option<String>,
+    pub tags: Vec<String>,
     pub globs: Vec<String>,
     pub always_apply: Option<bool>,
 }
@@ -89,21 +90,26 @@ pub fn strip_frontmatter(content: &str) -> &str {
 
 fn parse_frontmatter_lines(lines: &[String]) -> Frontmatter {
     let mut fm = Frontmatter::default();
-    let mut in_globs_list = false;
+    let mut list_target: Option<ListTarget> = None;
 
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_globs_list && let Some(item) = trimmed.strip_prefix('-') {
+        if let Some(target) = list_target
+            && let Some(item) = trimmed.strip_prefix('-')
+        {
             let cleaned = unquote(item.trim());
             if !cleaned.is_empty() {
-                fm.globs.push(cleaned);
+                match target {
+                    ListTarget::Globs => fm.globs.push(cleaned),
+                    ListTarget::Tags => push_unique_tag(&mut fm.tags, cleaned),
+                }
             }
             continue;
         }
-        in_globs_list = false;
+        list_target = None;
 
         let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
             continue;
@@ -131,31 +137,53 @@ fn parse_frontmatter_lines(lines: &[String]) -> Frontmatter {
                     _ => None,
                 };
             }
+            "tags" => {
+                if val.is_empty() {
+                    list_target = Some(ListTarget::Tags);
+                } else {
+                    for tag in parse_inline_list(val) {
+                        push_unique_tag(&mut fm.tags, tag);
+                    }
+                }
+            }
             "globs" | "applyto" | "apply_to" => {
                 if val.is_empty() {
-                    in_globs_list = true;
-                } else if val.starts_with('[') && val.ends_with(']') {
-                    let inner = &val[1..val.len() - 1];
-                    for part in inner.split(',') {
-                        let cleaned = unquote(part.trim());
-                        if !cleaned.is_empty() {
-                            fm.globs.push(cleaned);
-                        }
-                    }
+                    list_target = Some(ListTarget::Globs);
                 } else {
-                    let unwrapped = unquote(val);
-                    for part in unwrapped.split(',') {
-                        let cleaned = unquote(part.trim());
-                        if !cleaned.is_empty() {
-                            fm.globs.push(cleaned);
-                        }
-                    }
+                    fm.globs.extend(parse_inline_list(val));
                 }
             }
             _ => {}
         }
     }
     fm
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListTarget {
+    Globs,
+    Tags,
+}
+
+fn parse_inline_list(val: &str) -> Vec<String> {
+    let source = if val.starts_with('[') && val.ends_with(']') {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    };
+    let unwrapped = unquote(source);
+    unwrapped
+        .split(',')
+        .map(|part| unquote(part.trim()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn push_unique_tag(tags: &mut Vec<String>, tag: String) {
+    let normalized = tag.trim().to_string();
+    if !normalized.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(&normalized)) {
+        tags.push(normalized);
+    }
 }
 
 fn unquote(s: &str) -> String {

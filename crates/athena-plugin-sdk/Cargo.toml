@@ -1,0 +1,11 @@
+[package]
+name = "athena-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal zero-bloat SDK for authoring Athena tool plugins (WASM + native RPC)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

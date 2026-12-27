@@ -300,6 +300,7 @@ async fn fallback_endpoint_strictly_receives_fallback_model_id_on_429() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let backend = Arc::new(LocalBackend::new(dir.path()).expect("backend"));
@@ -389,6 +390,7 @@ async fn verifier_failure_routes_directly_to_active_coder_without_verify_llm() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let backend = Arc::new(LocalBackend::new(dir.path()).expect("backend"));
@@ -468,6 +470,7 @@ async fn incremental_sqlite_persistence_survives_mid_turn_error_and_write_file_b
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let mut history = Vec::new();
@@ -716,6 +719,7 @@ async fn mid_turn_soft_steer_and_hard_interrupt_preserve_valid_tool_pairing() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let (handle, control) = TurnControl::pair(CancellationToken::new());
@@ -811,6 +815,7 @@ async fn btw_side_question_sees_context_and_leaves_history_and_sqlite_unchanged(
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let sink = Arc::new(CollectingEventSink::new());
@@ -888,6 +893,7 @@ async fn mid_turn_soft_steer_injects_guidance_before_step_two() {
         plan_mode: false,
         files_seen: Arc::new(Mutex::new(HashMap::new())),
         last_verifier_errors: Arc::new(Mutex::new(None)),
+        hook_runner: Default::default(),
     };
 
     let sink = Arc::new(CollectingEventSink::new());

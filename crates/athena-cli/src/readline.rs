@@ -11,8 +11,25 @@ use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 
 pub const SLASH_COMMANDS: &[&str] = &[
-    "/steer", "/steer!", "/btw", "/plan", "/compact", "/diff", "/undo", "/cost", "/model",
-    "/reload", "/resume", "/clear", "/setup", "/help", "/exit",
+    "/steer",
+    "/steer!",
+    "/btw",
+    "/plan",
+    "/ext",
+    "/sandbox",
+    "/memory",
+    "/remember",
+    "/compact",
+    "/diff",
+    "/undo",
+    "/cost",
+    "/model",
+    "/reload",
+    "/resume",
+    "/clear",
+    "/setup",
+    "/help",
+    "/exit",
 ];
 
 const MAX_HISTORY_ENTRIES: usize = 2_000;
@@ -215,7 +232,7 @@ mod tests {
 
         let (start_re, matches_re) = complete_input("/re", &sessions);
         assert_eq!(start_re, 0);
-        assert_eq!(matches_re, vec!["/reload", "/resume"]);
+        assert_eq!(matches_re, vec!["/remember", "/reload", "/resume"]);
 
         let (start_st, matches_st) = complete_input("/st", &sessions);
         assert_eq!(start_st, 0);

@@ -342,6 +342,172 @@ pub async fn run_chat(
                     }
                     Err(e) => ui.print_err(&format!("Reload failed: {e}")),
                 },
+                "/memory" => {
+                    let sub = parts.next().unwrap_or("list");
+                    let rest = input
+                        .strip_prefix("/memory")
+                        .unwrap_or("")
+                        .trim()
+                        .strip_prefix(sub)
+                        .unwrap_or("")
+                        .trim();
+                    match sub {
+                        "list" => {
+                            let all = athena_core::LessonStore::load_all(backend.root());
+                            if all.is_empty() {
+                                println!("No learned lessons recorded yet.");
+                            } else {
+                                for l in all {
+                                    let scope = match l.scope {
+                                        athena_types::LessonScope::Project => "proj",
+                                        athena_types::LessonScope::Global => "glob",
+                                    };
+                                    println!(
+                                        "  {} [{scope}] ({:.0}% conf, {}x) — {}",
+                                        l.id,
+                                        l.confidence * 100.0,
+                                        l.times_applied,
+                                        l.rule
+                                    );
+                                }
+                            }
+                        }
+                        "add" => {
+                            if rest.is_empty() {
+                                ui.print_warn("Usage: /memory add <rule>");
+                            } else {
+                                match athena_core::LessonStore::add_lesson(
+                                    backend.root(),
+                                    athena_types::LessonScope::Project,
+                                    rest,
+                                    Vec::new(),
+                                    "user-added",
+                                ) {
+                                    Ok(entry) => ui.print_ok(&format!(
+                                        "Added lesson `{}`: {}",
+                                        entry.id, entry.rule
+                                    )),
+                                    Err(e) => ui.print_err(&format!("Error: {e}")),
+                                }
+                            }
+                        }
+                        "delete" => {
+                            if rest.is_empty() {
+                                ui.print_warn("Usage: /memory delete <id>");
+                            } else {
+                                match athena_core::LessonStore::delete_lesson(backend.root(), rest)
+                                {
+                                    Ok(true) => ui.print_ok(&format!("Deleted lesson `{rest}`.")),
+                                    Ok(false) => ui.print_warn(&format!("Lesson `{rest}` not found.")),
+                                    Err(e) => ui.print_err(&format!("Error: {e}")),
+                                }
+                            }
+                        }
+                        "clear" => match athena_core::LessonStore::clear_project(backend.root()) {
+                            Ok(n) => ui.print_ok(&format!("Cleared {n} project lesson(s).")),
+                            Err(e) => ui.print_err(&format!("Error: {e}")),
+                        },
+                        "promote" => {
+                            if rest.is_empty() {
+                                ui.print_warn("Usage: /memory promote <id>");
+                            } else {
+                                match athena_core::LessonStore::promote_to_global(
+                                    backend.root(),
+                                    rest,
+                                ) {
+                                    Ok(Some(entry)) => ui.print_ok(&format!(
+                                        "Promoted `{}` to global memory.",
+                                        entry.id
+                                    )),
+                                    Ok(None) => ui.print_warn(&format!(
+                                        "Project lesson `{rest}` not found."
+                                    )),
+                                    Err(e) => ui.print_err(&format!("Error: {e}")),
+                                }
+                            }
+                        }
+                        other => ui.print_warn(&format!(
+                            "Unknown /memory subcommand `{other}`. Use list | add | delete | clear | promote."
+                        )),
+                    }
+                }
+                "/remember" => {
+                    let slug = parts.next().unwrap_or("");
+                    let body = input
+                        .strip_prefix("/remember")
+                        .unwrap_or("")
+                        .trim()
+                        .strip_prefix(slug)
+                        .unwrap_or("")
+                        .trim();
+                    if slug.is_empty() || body.is_empty() {
+                        ui.print_warn("Usage: /remember <slug> <instructions>");
+                    } else {
+                        match athena_core::crystallize_learned_skill(backend.root(), slug, body) {
+                            Ok(path) => ui
+                                .print_ok(&format!("Saved procedural skill at {}", path.display())),
+                            Err(e) => ui.print_err(&format!("Error: {e}")),
+                        }
+                    }
+                }
+                "/sandbox" => {
+                    let mgr = athena_sandbox::SandboxManager::new(backend.root());
+                    match parts.next().unwrap_or("list") {
+                        "list" => {
+                            let list = mgr.list();
+                            println!(
+                                "Sandbox: provider={} network={} timeout={}s mem={}MB",
+                                config.sandbox.provider.as_str(),
+                                config.sandbox.default_network,
+                                config.sandbox.timeout_secs,
+                                config.sandbox.memory_mb
+                            );
+                            if list.is_empty() {
+                                println!("No active worktree sandboxes.");
+                            } else {
+                                for sb in list {
+                                    let lbl = sb.label.as_deref().unwrap_or("-");
+                                    let sha = sb
+                                        .base_commit
+                                        .as_deref()
+                                        .map(|s| &s[..s.len().min(8)])
+                                        .unwrap_or("-");
+                                    println!("  {}  {lbl}  @{sha}", sb.id);
+                                }
+                            }
+                        }
+                        "diff" | "inspect" => {
+                            if let Some(id) = parts.next() {
+                                match mgr.diff(id) {
+                                    Ok(d) if d.trim().is_empty() => {
+                                        println!("Sandbox `{id}` has no uncommitted changes.");
+                                    }
+                                    Ok(d) => print!("{d}"),
+                                    Err(e) => ui.print_err(&format!("sandbox diff error: {e}")),
+                                }
+                            } else {
+                                ui.print_warn("Usage: /sandbox diff <id>");
+                            }
+                        }
+                        "discard" => {
+                            if let Some(id) = parts.next() {
+                                match mgr.discard(id) {
+                                    Ok(()) => ui.print_ok(&format!("Discarded sandbox `{id}`.")),
+                                    Err(e) => ui.print_err(&format!("sandbox discard error: {e}")),
+                                }
+                            } else {
+                                ui.print_warn("Usage: /sandbox discard <id>");
+                            }
+                        }
+                        "clean" => {
+                            let n = mgr.clean_all();
+                            ui.print_ok(&format!("Cleaned {n} active sandbox(es)."));
+                        }
+                        other => ui.print_warn(&format!(
+                            "Unknown /sandbox subcommand `{other}`. Use list | diff <id> | discard <id> | clean."
+                        )),
+                    }
+                }
                 "/plan" => {
                     plan_mode = !plan_mode;
                     ui.print_ok(&format!(
@@ -565,11 +731,6 @@ pub async fn run_chat(
         }
 
         let secrets = DotEnvSecretResolver::load(backend.root());
-        let tools = Arc::new(ToolRegistry::with_defaults());
-        let verifier = Arc::new(AutoVerifierHook::new(
-            config.verifiers.clone(),
-            config.context.max_tool_output_chars,
-        ));
         let turn_broker = is_tty.then(|| Arc::new(StdinBroker::start_for_turn()));
         let interaction: Arc<dyn InteractionHandler> = if yes {
             Arc::new(AutoPolicyHandler::allow_all_safe())
@@ -580,6 +741,18 @@ pub async fn run_chat(
                 config.hitl.auto_allow_tier1(config.workspace.backend),
             ))
         };
+        let mut tools_reg = ToolRegistry::with_defaults();
+        if !config.subagents.is_empty() {
+            tools_reg.register(Arc::new(athena_acp::AcpDelegateTool::new(
+                config.subagents.clone(),
+                Arc::clone(&interaction),
+            )));
+        }
+        let tools = Arc::new(tools_reg);
+        let verifier = Arc::new(AutoVerifierHook::new(
+            config.verifiers.clone(),
+            config.context.max_tool_output_chars,
+        ));
         let engine = match WorkflowEngine::from_config(config.clone(), &secrets, tools, verifier) {
             Ok(e) => Arc::new(
                 e.with_interaction(interaction)

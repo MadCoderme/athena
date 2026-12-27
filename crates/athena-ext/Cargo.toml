@@ -1,0 +1,32 @@
+[package]
+name = "athena-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Modular extension installer, cross-format importer, WASM & native-RPC tool host, and lifecycle hooks"
+
+[features]
+default = ["wasm-plugins"]
+wasm-plugins = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
+[dependencies]
+athena-types.workspace = true
+athena-tools.workspace = true
+athena-skills.workspace = true
+athena-plugin-sdk.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat.workspace = true

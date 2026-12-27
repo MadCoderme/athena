@@ -1,5 +1,6 @@
 mod chat;
 mod env_secrets;
+mod ext_cmd;
 mod hitl;
 mod markdown;
 mod readline;
@@ -20,7 +21,9 @@ use athena_core::{
     SessionStore, WorkflowEngine,
 };
 use athena_tools::ToolRegistry;
-use athena_types::{AthenaConfig, Attachment, BackendKind, ConfigOverrides, RunStatus, UserInput};
+use athena_types::{
+    AthenaConfig, Attachment, BackendKind, ConfigOverrides, RunStatus, SecretResolver, UserInput,
+};
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -139,6 +142,21 @@ enum Commands {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Manage modular extensions and Rust tool plugins
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
+    },
+    /// Show aggregated telemetry and model routing recommendations
+    Stats,
+    /// Check local Athena health, tools, sandbox, memory, and ACP subagents
+    Doctor,
+    /// Run Athena as a bidirectional ACP JSON-RPC 2.0 server over stdio
+    Acp {
+        /// Run deterministic mock ACP server for loopback testing
+        #[arg(long)]
+        mock: bool,
+    },
     /// Run reproducible hybrid-model benchmarks
     Bench {
         /// Path to benchmark suite directory
@@ -169,6 +187,47 @@ enum SkillsAction {
     Remove {
         /// Skill ID (slug)
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExtAction {
+    /// Install an extension from github:owner/repo, athena:// deep link, ./local, or catalog name
+    Install {
+        /// Extension source
+        source: String,
+        /// Target scope: project | global
+        #[arg(long, default_value = "project")]
+        scope: String,
+        /// Symlink local extension directory instead of copying (for dev)
+        #[arg(long)]
+        link: bool,
+        /// Auto-approve safe (low/medium risk) extensions
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List installed extensions
+    List,
+    /// Remove an installed extension by ID
+    Remove {
+        /// Extension ID (slug)
+        id: String,
+    },
+    /// Update an installed extension by ID
+    Update {
+        /// Extension ID (slug)
+        id: String,
+        /// Auto-approve safe (low/medium risk) updates
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Scaffold a new modular extension with a Rust tool template
+    Create {
+        /// Extension name
+        name: String,
+        /// Optional target directory (defaults to ./<slug>)
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -240,6 +299,35 @@ fn main() -> ExitCode {
             SkillsAction::Search { query, limit } => run_async(cmd_skills_search(query, limit)),
             SkillsAction::Remove { id } => cmd_skills_remove(&id),
         },
+        Some(Commands::Ext { action }) => match action {
+            ExtAction::Install {
+                source,
+                scope,
+                link,
+                yes,
+            } => {
+                let config = load_config(false, None, None);
+                match config {
+                    Ok(cfg) => {
+                        run_async(ext_cmd::cmd_ext_install(&source, &scope, link, yes, &cfg))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            ExtAction::List => ext_cmd::cmd_ext_list(),
+            ExtAction::Remove { id } => ext_cmd::cmd_ext_remove(&id),
+            ExtAction::Update { id, yes } => {
+                let config = load_config(false, None, None);
+                match config {
+                    Ok(cfg) => run_async(ext_cmd::cmd_ext_update(&id, yes, &cfg)),
+                    Err(e) => Err(e),
+                }
+            }
+            ExtAction::Create { name, dir } => ext_cmd::cmd_ext_create(&name, dir),
+        },
+        Some(Commands::Stats) => cmd_stats(),
+        Some(Commands::Doctor) => cmd_doctor(),
+        Some(Commands::Acp { mock }) => run_async(cmd_acp(mock)),
         Some(Commands::Bench {
             suite,
             matrix,
@@ -528,11 +616,7 @@ async fn cmd_run(
     };
 
     let secrets = DotEnvSecretResolver::load(&cwd);
-    let tools = Arc::new(ToolRegistry::with_defaults());
-    let verifier = Arc::new(AutoVerifierHook::new(
-        config.verifiers.clone(),
-        config.context.max_tool_output_chars,
-    ));
+    let mut tools_reg = ToolRegistry::with_defaults();
     let interaction: Arc<dyn athena_core::InteractionHandler> = if yes {
         Arc::new(athena_core::AutoPolicyHandler::allow_all_safe())
     } else if json || !std::io::stdin().is_terminal() {
@@ -542,6 +626,17 @@ async fn cmd_run(
     } else {
         Arc::new(hitl::CliInteractionHandler::default())
     };
+    if !config.subagents.is_empty() {
+        tools_reg.register(Arc::new(athena_acp::AcpDelegateTool::new(
+            config.subagents.clone(),
+            Arc::clone(&interaction),
+        )));
+    }
+    let tools = Arc::new(tools_reg);
+    let verifier = Arc::new(AutoVerifierHook::new(
+        config.verifiers.clone(),
+        config.context.max_tool_output_chars,
+    ));
     let engine = WorkflowEngine::from_config(config.clone(), &secrets, tools, verifier)
         .map_err(|e| e.to_string())?
         .with_interaction(interaction)
@@ -769,5 +864,139 @@ async fn cmd_bench(suite: PathBuf, matrix: PathBuf, json: bool) -> Result<ExitCo
     } else {
         print!("{}", report.to_markdown());
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_stats() -> Result<ExitCode, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let db_path = cwd.join(".athena").join("sessions.db");
+    if !db_path.exists() {
+        println!("No telemetry recorded yet (missing .athena/sessions.db).");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let store = SessionStore::open(&db_path).map_err(|e| e.to_string())?;
+    let stats = store.aggregate_routing_stats().map_err(|e| e.to_string())?;
+    if stats.is_empty() {
+        println!("No telemetry rows recorded yet.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:<8} {:<30} {:>5} {:>7} {:>9} {:>9} {:>7}",
+        "LANG", "MODEL", "RUNS", "PASS%", "AVG$", "AVG_MS", "CACHE%"
+    );
+    for row in stats {
+        println!(
+            "{:<8} {:<30} {:>5} {:>6.0}% ${:>8.4} {:>8}ms {:>6.0}%",
+            row.language,
+            row.model,
+            row.runs,
+            row.pass_rate * 100.0,
+            row.avg_cost_usd,
+            row.avg_duration_ms,
+            row.cache_hit_pct
+        );
+    }
+    let recs = store.recommend_routing().map_err(|e| e.to_string())?;
+    if !recs.is_empty() {
+        println!("\nRouting recommendations:");
+        for r in recs {
+            println!("  - {r}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_doctor() -> Result<ExitCode, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let config = load_config(false, None, None)?;
+    let secrets = DotEnvSecretResolver::load(&cwd);
+
+    println!("Athena Doctor v{}", env!("CARGO_PKG_VERSION"));
+    println!("Workspace: {}", cwd.display());
+    println!(
+        "Config: {}",
+        if cwd.join("athena.toml").exists() {
+            "project ./athena.toml"
+        } else {
+            "defaults / user config"
+        }
+    );
+
+    let key_status = |cfg: &athena_types::ModelConfig| -> &'static str {
+        match cfg.provider {
+            athena_types::ProviderKind::Ollama => "local (no key required)",
+            _ => match cfg.api_key_env.as_deref() {
+                Some(var) if secrets.resolve(var).is_some() => "key present",
+                Some(_) => "key MISSING",
+                None => "no api_key_env",
+            },
+        }
+    };
+    println!(
+        "Coder model: {} ({}) [{}]",
+        config.models.coder.model,
+        config.models.coder.provider.as_str(),
+        key_status(&config.models.coder)
+    );
+
+    let bin_check = |bin: &str| -> &'static str {
+        if std::process::Command::new("which")
+            .arg(bin)
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success())
+        {
+            "found"
+        } else {
+            "missing"
+        }
+    };
+    println!(
+        "Tools: git={} bwrap={} docker={} podman={} python3={} node={}",
+        bin_check("git"),
+        bin_check("bwrap"),
+        bin_check("docker"),
+        bin_check("podman"),
+        bin_check("python3"),
+        bin_check("node"),
+    );
+
+    let proj_lessons = athena_core::LessonStore::load_project(&cwd).lessons.len();
+    let global_lessons = athena_core::LessonStore::load_global().lessons.len();
+    println!("Memory: {proj_lessons} project lesson(s), {global_lessons} global lesson(s)");
+
+    let ext_mgr = athena_ext::ExtensionManager::discover(&cwd);
+    println!("Extensions: {} discovered", ext_mgr.extensions.len());
+    println!("ACP subagents: {} configured", config.subagents.len());
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_acp(mock: bool) -> Result<ExitCode, String> {
+    if mock {
+        athena_acp::AcpServer::serve_stdio(Arc::new(athena_acp::MockEchoAcpBackend::default()))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let config = load_config(false, None, None)?;
+    let secrets = DotEnvSecretResolver::load(&cwd);
+    let tools = Arc::new(ToolRegistry::with_defaults());
+    let verifier = Arc::new(AutoVerifierHook::new(
+        config.verifiers.clone(),
+        config.context.max_tool_output_chars,
+    ));
+    let engine = Arc::new(
+        WorkflowEngine::from_config(config.clone(), &secrets, tools, verifier)
+            .map_err(|e| e.to_string())?,
+    );
+    let backend = build_backend(&cwd, config.workspace.backend, "acp")?;
+    let store = SessionStore::open_in_workspace(&cwd).ok().map(Arc::new);
+    athena_acp::AcpServer::serve_stdio(Arc::new(athena_acp::EngineAcpBackend::new(
+        engine, backend, store,
+    )))
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
 }

@@ -49,6 +49,8 @@ pub struct SkillMeta {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub scope: SkillScope,
     pub format: SkillSourceFormat,
     pub root_dir: PathBuf,
