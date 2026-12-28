@@ -65,18 +65,40 @@ impl SecretResolver for MapSecretResolver {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CliColorsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+}
+
+impl CliColorsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.accent.is_none() && self.cream.is_none() && self.bg.is_none() && self.surface.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CliConfig {
     pub show_thinking: bool,
     pub theme: String,
+    #[serde(default, skip_serializing_if = "CliColorsConfig::is_empty")]
+    pub colors: CliColorsConfig,
 }
 
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
             show_thinking: false,
-            theme: "dark".to_string(),
+            theme: "odyssey".to_string(),
+            colors: CliColorsConfig::default(),
         }
     }
 }

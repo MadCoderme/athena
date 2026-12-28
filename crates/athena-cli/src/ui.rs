@@ -71,20 +71,72 @@ impl Ui {
     }
 
     pub fn format_banner(&self, version: &str) -> Vec<String> {
-        let inner = self.width - 2;
-        let title = format!("ATHENA v{version}");
-        let subtitle = "Lightweight BYOK AI Coding Harness · Interactive Cockpit";
-        let top = format!("╭{}╮", "─".repeat(inner));
-        let bot = format!("╰{}╯", "─".repeat(inner));
-        let line1 = pad_inside(&format!("  {}", self.bold_cyan(&title)), inner);
-        let line2 = pad_inside(&format!("  {}", self.dim(subtitle)), inner);
-
+        let marker = self.green("◆");
+        let name = self.bold("athena");
+        let ver = self.dim(&format!("v{version}"));
+        let tagline = self.dim("odyssey coding harness");
         vec![
-            self.cyan(&top),
-            format!("{} {} {}", self.cyan("│"), line1, self.cyan("│")),
-            format!("{} {} {}", self.cyan("│"), line2, self.cyan("│")),
-            self.cyan(&bot),
+            format!("  {marker}  {name}  {ver}"),
+            format!("     {tagline}"),
         ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn print_minimal_welcome(
+        &self,
+        version: &str,
+        workspace: &str,
+        branch: Option<&str>,
+        model: &str,
+        tools_summary: &str,
+        missing_key: Option<&str>,
+    ) {
+        println!();
+        for line in self.format_minimal_welcome(
+            version,
+            workspace,
+            branch,
+            model,
+            tools_summary,
+            missing_key,
+        ) {
+            println!("{line}");
+        }
+    }
+
+    pub fn format_minimal_welcome(
+        &self,
+        version: &str,
+        workspace: &str,
+        branch: Option<&str>,
+        model: &str,
+        tools_summary: &str,
+        missing_key: Option<&str>,
+    ) -> Vec<String> {
+        let ws = match branch {
+            Some(b) if !b.is_empty() => format!("{workspace} · {b}"),
+            _ => workspace.to_string(),
+        };
+        let mut lines = self.format_banner(version);
+        lines.push(String::new());
+        lines.push(format!(
+            "  {}  {ws}",
+            self.dim(&format!("{:<10}", "workspace"))
+        ));
+        lines.push(format!(
+            "  {}  {model} · {tools_summary}",
+            self.dim(&format!("{:<10}", "model"))
+        ));
+        lines.push(format!(
+            "  {}  {}",
+            self.dim(&format!("{:<10}", "shortcuts")),
+            self.dim("@ context · / commands · /resume · /help")
+        ));
+        if let Some(msg) = missing_key {
+            lines.push(String::new());
+            lines.push(format!("  {} {msg}", self.yellow("▲")));
+        }
+        lines
     }
 
     pub fn print_step_header(&self, step: usize, total: usize, title: &str, subtitle: &str) {
@@ -660,9 +712,24 @@ mod tests {
             ansi: false,
             width: 72,
         };
-        for line in ui.format_banner("0.1.0") {
-            assert_eq!(visible_len(&line), 72, "bad banner line width: {line}");
+        let banner = ui.format_banner("0.1.0");
+        assert!(!banner.is_empty());
+        for line in &banner {
+            assert!(
+                !line.contains('╭') && !line.contains('╰'),
+                "minimal banner must be unboxed: {line}"
+            );
         }
+        let welcome = ui.format_minimal_welcome(
+            "0.1.0",
+            "example",
+            Some("master"),
+            "openrouter/free",
+            "lazy (10 core)",
+            Some("Missing OPENROUTER_API_KEY — run /setup"),
+        );
+        assert!(welcome.iter().any(|l| l.contains("odyssey coding harness")));
+        assert!(welcome.iter().any(|l| l.contains("OPENROUTER_API_KEY")));
         let panel = ui.format_kv_panel(
             "Interactive Session",
             &[

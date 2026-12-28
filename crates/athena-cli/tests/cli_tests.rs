@@ -23,6 +23,14 @@ fn help_and_version_succeed() {
     assert!(stdout.contains("diff"));
     assert!(stdout.contains("undo"));
     assert!(stdout.contains("bench"));
+    assert!(stdout.contains("ui"));
+
+    let ui_help = Command::new(bin_path())
+        .args(["ui", "--help"])
+        .output()
+        .expect("ui help");
+    assert!(ui_help.status.success());
+    assert!(String::from_utf8_lossy(&ui_help.stdout).contains("--session"));
 
     let ver = Command::new(bin_path())
         .arg("--version")
@@ -49,7 +57,7 @@ fn status_dashboard_renders_environment_models_and_keys() {
         .expect("status");
     assert!(status.status.success());
     let out = String::from_utf8_lossy(&status.stdout);
-    assert!(out.contains("ATHENA"));
+    assert!(out.contains("athena"));
     assert!(out.contains("Environment"));
     assert!(out.contains("Models"));
     assert!(out.contains("openrouter"));

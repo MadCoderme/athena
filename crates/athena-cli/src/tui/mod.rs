@@ -19,8 +19,8 @@ use athena_core::{
 };
 use athena_tools::{FileHashMap, ToolRegistry};
 use athena_types::{
-    AgentEvent, AthenaConfig, Message, ModelRole, PermissionDecision, PlanDecision, UserAnswer,
-    UserInput,
+    AgentEvent, AthenaConfig, Message, ModelRole, PermissionDecision, PlanDecision, SecretResolver,
+    UserAnswer, UserInput,
 };
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -110,6 +110,29 @@ fn install_panic_hook() {
     }));
 }
 
+fn compute_active_missing_api_key_hint(config: &AthenaConfig, root: &Path) -> Option<String> {
+    let env_var = config
+        .models
+        .coder
+        .api_key_env
+        .as_deref()
+        .or_else(|| config.models.coder.provider.default_api_key_env())?;
+    let secrets = DotEnvSecretResolver::load(root);
+    if secrets.resolve(env_var).is_none() {
+        Some(format!("Missing {env_var} — run /setup"))
+    } else {
+        None
+    }
+}
+
+fn tools_summary_label(config: &AthenaConfig) -> String {
+    if config.tools.lazy_loading {
+        "lazy (10 core)".to_string()
+    } else {
+        "all tools".to_string()
+    }
+}
+
 fn detect_git_branch(root: &Path) -> Option<String> {
     let out = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -175,7 +198,7 @@ pub async fn run_tui_chat(
     install_panic_hook();
     let _guard = TerminalGuard;
     let mut terminal = TerminalGuard::enter()?;
-    let theme = Theme::from_name(&config.cli.theme);
+    let mut theme = Theme::from_config(&config.cli);
 
     let ws_name = backend
         .root()
@@ -202,6 +225,8 @@ pub async fn run_tui_chat(
         composer,
     );
     app.expanded_details = verbose;
+    app.tools_summary = tools_summary_label(&config);
+    app.missing_api_key_hint = compute_active_missing_api_key_hint(&config, backend.root());
 
     let mut last_snapshot: Option<String> = None;
     let mut conversation_history: Vec<Message> = Vec::new();
@@ -608,6 +633,7 @@ pub async fn run_tui_chat(
                                 if let Some(cmd_outcome) = handle_submitted_command(
                                     &text,
                                     &mut config,
+                                    &mut theme,
                                     &backend,
                                     store,
                                     &mut app,
@@ -647,11 +673,18 @@ pub async fn run_tui_chat(
                                                 Some(config.clone()),
                                             ) {
                                                 config = res.config;
+                                                theme = Theme::from_config(&config.cli);
                                                 app.coder_label = format!(
                                                     "{}/{}",
                                                     config.models.coder.provider.as_str(),
                                                     config.models.coder.model
                                                 );
+                                                app.tools_summary = tools_summary_label(&config);
+                                                app.missing_api_key_hint =
+                                                    compute_active_missing_api_key_hint(
+                                                        &config,
+                                                        backend.root(),
+                                                    );
                                                 app.push_notice("Reloaded active configuration.", NoticeLevel::Info);
                                             }
                                             terminal = TerminalGuard::enter()?;
@@ -1111,6 +1144,7 @@ enum CommandOutcome {
 async fn handle_submitted_command(
     text: &str,
     config: &mut AthenaConfig,
+    theme: &mut Theme,
     backend: &Arc<dyn ExecutionBackend>,
     store: &SessionStore,
     app: &mut TuiApp,
@@ -1616,13 +1650,20 @@ async fn handle_submitted_command(
             match reload_chat_config(backend.root()) {
                 Ok(new_cfg) => {
                     *config = new_cfg;
+                    *theme = Theme::from_config(&config.cli);
                     app.coder_label = format!(
                         "{}/{}",
                         config.models.coder.provider.as_str(),
                         config.models.coder.model
                     );
+                    app.tools_summary = tools_summary_label(config);
+                    app.missing_api_key_hint =
+                        compute_active_missing_api_key_hint(config, backend.root());
                     app.push_notice(
-                        format!("Reloaded athena.toml — coder: {}", app.coder_label),
+                        format!(
+                            "Reloaded athena.toml — coder: {} · theme: {}",
+                            app.coder_label, config.cli.theme
+                        ),
                         NoticeLevel::Info,
                     );
                 }

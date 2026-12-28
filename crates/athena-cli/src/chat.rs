@@ -86,46 +86,46 @@ pub async fn run_chat(
 
     let ui = Ui::detect();
     ui.clear_screen();
-    ui.print_banner(env!("CARGO_PKG_VERSION"));
     let secrets = DotEnvSecretResolver::load(backend.root());
-    ui.print_kv_panel(
-        "Interactive Session",
-        &[
-            ("Session", active_session.clone()),
-            ("Workspace", backend.root().display().to_string()),
-            (
-                "Coder",
-                format!(
-                    "{}/{}",
-                    config.models.coder.provider.as_str(),
-                    config.models.coder.model
-                ),
-            ),
-            (
-                "Plan Mode",
-                if plan_mode {
-                    "ON (toggle with /plan)".to_string()
-                } else {
-                    "OFF (toggle with /plan)".to_string()
-                },
-            ),
-            (
-                "Commands",
-                "/steer  /steer!  /btw  /plan  /compact  /reload  /diff\n/undo  /cost  /model  /resume  /clear  /help  /exit"
-                    .to_string(),
-            ),
-        ],
+    let ws_name = backend
+        .root()
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| backend.root().display().to_string());
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(backend.root())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty());
+    let model_label = format!(
+        "{}/{}",
+        config.models.coder.provider.as_str(),
+        config.models.coder.model
     );
-    let required_missing: Vec<String> = crate::wizard::collect_required_api_keys(&config)
-        .into_iter()
+    let tools_summary = if config.tools.lazy_loading {
+        "lazy (10 core)"
+    } else {
+        "all tools"
+    };
+    let missing_key_msg = config
+        .models
+        .coder
+        .api_key_env
+        .as_deref()
+        .or_else(|| config.models.coder.provider.default_api_key_env())
         .filter(|k| secrets.resolve(k).is_none())
-        .collect();
-    if !required_missing.is_empty() {
-        ui.print_warn(&format!(
-            "Missing API key(s): {} — type /setup to configure.",
-            required_missing.join(", ")
-        ));
-    }
+        .map(|k| format!("Missing {k} — type /setup to configure."));
+    ui.print_minimal_welcome(
+        env!("CARGO_PKG_VERSION"),
+        &ws_name,
+        branch.as_deref(),
+        &model_label,
+        tools_summary,
+        missing_key_msg.as_deref(),
+    );
 
     let mut pending_prompt: Option<String> = None;
     let mut idle_ctrl_c_count = 0u8;

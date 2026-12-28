@@ -15,10 +15,10 @@ pub use browser::{
     BrowserConfig, BrowserExternalPolicy, BrowserSearchConfig, BrowserSearchProvider,
 };
 pub use config::{
-    AcpSubagentConfig, AthenaConfig, BackendKind, CliConfig, ConfigError, ConfigOverrides,
-    ContextConfig, EnvSecretResolver, HitlConfig, MapSecretResolver, ModelConfig, ModelPricing,
-    ModelsConfig, ProviderKind, SecretResolver, SkillRemoteSearchPolicy, SkillScriptPolicy,
-    SkillsConfig, VerifierConfig, VerifierPreset, WorkspaceConfig, WritePolicy,
+    AcpSubagentConfig, AthenaConfig, BackendKind, CliColorsConfig, CliConfig, ConfigError,
+    ConfigOverrides, ContextConfig, EnvSecretResolver, HitlConfig, MapSecretResolver, ModelConfig,
+    ModelPricing, ModelsConfig, ProviderKind, SecretResolver, SkillRemoteSearchPolicy,
+    SkillScriptPolicy, SkillsConfig, VerifierConfig, VerifierPreset, WorkspaceConfig, WritePolicy,
 };
 pub use events::{
     AgentEvent, BudgetKind, GraphNode, ModelRole, RunStatus, SessionSummary, SessionUsage,

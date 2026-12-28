@@ -126,6 +126,12 @@ enum Commands {
         #[arg(long)]
         plain: bool,
     },
+    /// Launch the Athena desktop window detached (zero Tauri linkage in CLI)
+    Ui {
+        /// Optional session ID to resume in the desktop window
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Show proposed diff for the latest or specified session
     Diff {
         /// Session ID
@@ -293,6 +299,7 @@ fn main() -> ExitCode {
             plan,
             plain,
         )),
+        Some(Commands::Ui { session }) => cmd_ui(session),
         Some(Commands::Diff { session }) => run_async(cmd_diff(session)),
         Some(Commands::Undo { session }) => run_async(cmd_undo(session)),
         Some(Commands::Skills { action }) => match action {
@@ -1000,4 +1007,123 @@ async fn cmd_acp(mock: bool) -> Result<ExitCode, String> {
     .await
     .map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn locate_window_binary(
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+    path_env: Option<&str>,
+) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "athena-window.exe"
+    } else {
+        "athena-window"
+    };
+
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    for rel in [
+        "apps/agent-window/src-tauri/target/release",
+        "apps/agent-window/src-tauri/target/debug",
+    ] {
+        let candidate = cwd.join(rel).join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn cmd_ui(session: Option<String>) -> Result<ExitCode, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var("PATH").ok();
+
+    let Some(bin) = locate_window_binary(exe_dir.as_deref(), &cwd, path_env.as_deref()) else {
+        return Err(
+            "athena-window binary not found. Build it with:\n  npm --prefix apps/agent-window run build && cargo build --release --manifest-path apps/agent-window/src-tauri/Cargo.toml"
+                .to_string(),
+        );
+    };
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--workspace")
+        .arg(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(sid) = session {
+        cmd.arg("--session").arg(sid);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch `{}`: {e}", bin.display()))?;
+    println!("Launched Athena Window ({})", bin.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locate_window_binary_prefers_sibling_then_dev_then_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_name = if cfg!(windows) {
+            "athena-window.exe"
+        } else {
+            "athena-window"
+        };
+        let exe_dir = dir.path().join("bin");
+        let dev_dir = dir
+            .path()
+            .join("apps/agent-window/src-tauri/target/release");
+        let path_dir = dir.path().join("pathbin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let path_bin = path_dir.join(bin_name);
+        std::fs::write(&path_bin, b"").unwrap();
+        let path_env = path_dir.display().to_string();
+
+        // Only PATH present -> selects PATH.
+        assert_eq!(
+            locate_window_binary(Some(&exe_dir), dir.path(), Some(&path_env)),
+            Some(path_bin.clone())
+        );
+
+        // Dev checkout overrides PATH.
+        let dev_bin = dev_dir.join(bin_name);
+        std::fs::write(&dev_bin, b"").unwrap();
+        assert_eq!(
+            locate_window_binary(Some(&exe_dir), dir.path(), Some(&path_env)),
+            Some(dev_bin.clone())
+        );
+
+        // Sibling overrides dev checkout & PATH.
+        let sib_bin = exe_dir.join(bin_name);
+        std::fs::write(&sib_bin, b"").unwrap();
+        assert_eq!(
+            locate_window_binary(Some(&exe_dir), dir.path(), Some(&path_env)),
+            Some(sib_bin)
+        );
+    }
 }

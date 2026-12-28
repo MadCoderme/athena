@@ -1,5 +1,57 @@
-/target
+# Rust build artifacts (root workspace & standalone apps/agent-window/src-tauri)
+/target/
+**/target/
+*.rs.bk
+
+# Tauri generated schemas & bundle outputs
+apps/agent-window/src-tauri/gen/
+
+# Node / Vite / Vitest frontend artifacts
+**/node_modules/
+**/dist/
+**/coverage/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Athena local session state & SQLite databases
 .athena/
+*.db
 *.db-wal
 *.db-shm
-example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local workspace config (keep athena.example.toml tracked)
+/athena.toml
+
+# Local scratch / example sandbox workspace (keep examples/ tracked)
+/example/
+
+# Secrets & credentials (never commit)
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.netrc
+.npmrc
+credentials.json
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

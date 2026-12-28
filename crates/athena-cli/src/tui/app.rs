@@ -255,6 +255,8 @@ pub struct TuiApp {
     pub show_thinking: bool,
     pub expanded_details: bool,
     pub mouse_capture: bool,
+    pub tools_summary: String,
+    pub missing_api_key_hint: Option<String>,
 
     pub transcript: Vec<TranscriptEntry>,
     pub scroll_from_bottom: usize,
@@ -319,6 +321,8 @@ impl TuiApp {
             show_thinking,
             expanded_details: false,
             mouse_capture: true,
+            tools_summary: "lazy (10 core)".to_string(),
+            missing_api_key_hint: None,
             transcript: Vec::new(),
             scroll_from_bottom: 0,
             auto_follow: true,
@@ -802,14 +806,6 @@ impl TuiApp {
         }
         if self.auto_follow {
             self.scroll_from_bottom = 0;
-        }
-    }
-
-    pub fn role_badge(&self) -> String {
-        if self.plan_mode {
-            "PLAN:ON".to_string()
-        } else {
-            "PLAN:OFF".to_string()
         }
     }
 

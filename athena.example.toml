@@ -110,7 +110,14 @@ write_policy = "default"                 # "default" (auto on worktree, ask on l
 
 [cli]
 show_thinking = false                    # Show model thinking tokens inline (or pass --show-thinking / -v)
-theme = "dark"                           # "dark" | "light" | "ansi"
+theme = "odyssey"                        # "odyssey" (default, cream+green on dark) | "odyssey-light" (cream canvas + forest green) | "ansi"
+
+# [cli.colors]
+# Optional exact hex overrides (all optional)
+# accent = "#4FA97A"
+# cream = "#F3EEE2"
+# bg = "#111613"
+# surface = "#1A221D"
 
 [verifiers]
 preset = "auto"                          # "auto" | "python" | "web-ts" | "rust" | "go" | "none"

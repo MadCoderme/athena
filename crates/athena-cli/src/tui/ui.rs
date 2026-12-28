@@ -20,6 +20,20 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
         return;
     }
 
+    if theme.has_opaque_canvas() {
+        frame.render_widget(Block::default().style(theme.canvas()), area);
+    }
+
+    let total_tok = app.session_usage.total.total_input()
+        + app.session_usage.total.output
+        + if app.is_busy {
+            app.turn_usage.total.total_input() + app.turn_usage.total.output
+        } else {
+            0
+        };
+    let show_usage_line = total_tok > 0 || app.is_busy;
+    let header_h: u16 = if show_usage_line { 3 } else { 2 };
+
     let chip_bar_h: u16 = if !app.composer.chips.is_empty() { 1 } else { 0 };
     let swarm_bar_h: u16 = u16::from(app.active_swarm.as_ref().is_some_and(|s| s.active));
     let status_bar_h: u16 = u16::from(
@@ -47,15 +61,15 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),                                                // Header
-            Constraint::Min(3),                                                   // Transcript
+            Constraint::Length(header_h), // Header
+            Constraint::Min(3),           // Transcript
             Constraint::Length(hitl_h + swarm_bar_h + status_bar_h + chip_bar_h), // Docked zone
             Constraint::Length(composer_h), // Always-live composer
-            Constraint::Length(1),          // Keybind footer
+            Constraint::Length(1),        // Keybind footer
         ])
         .split(area);
 
-    render_header(frame, chunks[0], app, theme);
+    render_header(frame, chunks[0], app, theme, show_usage_line, total_tok);
     render_transcript(frame, chunks[1], app, theme);
     render_docked_zone(
         frame,
@@ -93,119 +107,229 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
+fn render_header(
+    frame: &mut Frame,
+    area: Rect,
+    app: &TuiApp,
+    theme: &Theme,
+    show_usage_line: bool,
+    total_tok: u64,
+) {
     let branch_part = app
         .git_branch
         .as_deref()
         .map(|b| format!(" ({b})"))
         .unwrap_or_default();
-    let plan_style = if app.plan_mode {
-        theme.warning().add_modifier(Modifier::BOLD)
-    } else {
-        theme.muted()
-    };
-    let line1 = Line::from(vec![
-        Span::styled(" ◆ ", theme.brand_bold()),
-        Span::styled(format!("ATHENA v{}", app.version), theme.brand_bold()),
-        Span::raw("   "),
-        Span::styled(format!("{}{branch_part}", app.workspace_name), theme.text()),
-        Span::raw("   "),
-        Span::styled(format!("coder: {}", app.coder_label), theme.accent_bold()),
-        Span::raw("   "),
-        Span::styled(app.role_badge(), plan_style),
-    ]);
-
-    let total_tok = app.session_usage.total.total_input()
-        + app.session_usage.total.output
-        + if app.is_busy {
-            app.turn_usage.total.total_input() + app.turn_usage.total.output
-        } else {
-            0
-        };
-    let cache_pct = if app.is_busy && app.turn_usage.total.total_input() > 0 {
-        app.turn_usage.cache_hit_pct()
-    } else {
-        app.session_usage.cache_hit_pct()
-    };
-    let cost = app.session_usage.total.cost_usd
-        + if app.is_busy {
-            app.turn_usage.total.cost_usd
-        } else {
-            0.0
-        };
-    let base_cost = app.session_usage.baseline_cost_usd
-        + if app.is_busy {
-            app.turn_usage.baseline_cost_usd
-        } else {
-            0.0
-        };
-    let cost_text = if cost <= 0.0 {
-        if base_cost > 0.0 {
-            format!(
-                "free (~${base_cost:.2} saved vs {})",
-                crate::renderer::short_model_name(&app.baseline_model)
-            )
-        } else {
-            "free".to_string()
-        }
-    } else {
-        format!("${cost:.3}")
-    };
-    let mut line2_spans = vec![
-        Span::raw("   "),
-        Span::styled(format!("session: {}", app.session_id), theme.muted()),
-        Span::styled("  ·  ", theme.muted()),
-        Span::styled(
-            format!("{} tok ({cache_pct:.0}% cached)", format_tokens(total_tok)),
-            theme.text(),
-        ),
-        Span::styled("  ·  ", theme.muted()),
-        Span::styled(cost_text, theme.success()),
-    ];
+    let mut right_badges = Vec::new();
+    if app.plan_mode {
+        right_badges.push("PLAN:ON");
+    }
     if !app.mouse_capture {
-        line2_spans.push(Span::raw("   "));
-        line2_spans.push(Span::styled(
-            "[mouse: select]",
+        right_badges.push("[mouse: select]");
+    }
+    let right_text = right_badges.join("  ");
+    let right_w = display_width(&right_text);
+
+    let prefix_lead = " ◆ ";
+    let brand_word = "athena";
+    let fixed_left_w = display_width(prefix_lead) + display_width(brand_word);
+    let total_w = area.width as usize;
+    let right_reserve = if right_w > 0 { right_w + 1 } else { 0 };
+    let mid_budget = total_w.saturating_sub(fixed_left_w + right_reserve + 2);
+    let mid_raw = format!(
+        "  {}{}  {}",
+        app.workspace_name, branch_part, app.coder_label
+    );
+    let mid_text = if mid_budget >= 4 {
+        truncate_display_width(&mid_raw, mid_budget)
+    } else {
+        String::new()
+    };
+    let used_w = fixed_left_w + display_width(&mid_text) + right_w;
+    let gap_w = if right_w > 0 {
+        total_w.saturating_sub(used_w + 1).max(1)
+    } else {
+        0
+    };
+
+    let mut line1_spans = vec![
+        Span::styled(prefix_lead, theme.accent_bold()),
+        Span::styled(brand_word, theme.strong_bold()),
+        Span::styled(mid_text, theme.muted()),
+    ];
+    if right_w > 0 {
+        line1_spans.push(Span::raw(" ".repeat(gap_w)));
+        line1_spans.push(Span::styled(
+            right_text,
             theme.warning().add_modifier(Modifier::BOLD),
         ));
     }
-    let line2 = Line::from(line2_spans);
+    let mut header_lines = vec![Line::from(line1_spans)];
+
+    if show_usage_line {
+        let cache_pct = if app.is_busy && app.turn_usage.total.total_input() > 0 {
+            app.turn_usage.cache_hit_pct()
+        } else {
+            app.session_usage.cache_hit_pct()
+        };
+        let cost = app.session_usage.total.cost_usd
+            + if app.is_busy {
+                app.turn_usage.total.cost_usd
+            } else {
+                0.0
+            };
+        let base_cost = app.session_usage.baseline_cost_usd
+            + if app.is_busy {
+                app.turn_usage.baseline_cost_usd
+            } else {
+                0.0
+            };
+        let cost_text = if cost <= 0.0 {
+            if base_cost > 0.0 {
+                format!(
+                    "free (~${base_cost:.2} saved vs {})",
+                    crate::renderer::short_model_name(&app.baseline_model)
+                )
+            } else {
+                "free".to_string()
+            }
+        } else {
+            format!("${cost:.3}")
+        };
+        header_lines.push(Line::from(vec![
+            Span::raw("   "),
+            Span::styled(
+                format!(
+                    "{} tok ({cache_pct:.0}% cached) · ",
+                    format_tokens(total_tok)
+                ),
+                theme.muted(),
+            ),
+            Span::styled(cost_text, theme.success()),
+        ]));
+    }
 
     let block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(theme.border());
-    let para = Paragraph::new(vec![line1, line2]).block(block);
+    let para = Paragraph::new(header_lines).block(block);
     frame.render_widget(para, area);
 }
 
-fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp, theme: &Theme) {
-    let max_w = area.width.saturating_sub(2) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+fn render_welcome(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
+    let ws_val = match app.git_branch.as_deref() {
+        Some(b) if !b.is_empty() => format!("{} · {b}", app.workspace_name),
+        _ => app.workspace_name.clone(),
+    };
+    let model_val = format!("{} · {}", app.coder_label, app.tools_summary);
+    let shortcuts_val = "@ context · / commands · /resume · Ctrl+O details";
 
-    if app.transcript.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled("  ◆ ", theme.brand_bold()),
-            Span::styled(
-                "Ready. Type a task below, `@` to attach files/folders/symbols, or `/` for commands.",
-                theme.muted(),
-            ),
-        ]));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let is_narrow = area.width < 60;
+    let block_w = if is_narrow {
+        area.width.saturating_sub(4).max(16) as usize
+    } else {
+        area.width.saturating_sub(6).clamp(48, 68) as usize
+    };
+
+    if is_narrow {
+        let head = format!("◆  athena  v{}", app.version);
+        let head_disp = truncate_display_width(&head, block_w);
+        if let Some(rest) = head_disp.strip_prefix("◆  athena") {
+            lines.push(Line::from(vec![
+                Span::styled("◆  ", theme.accent_bold()),
+                Span::styled("athena", theme.strong_bold()),
+                Span::styled(rest.to_string(), theme.subtle()),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(head_disp, theme.accent_bold())));
+        }
         lines.push(Line::from(Span::styled(
-            "    While Athena works, the composer stays live for /steer, /steer!, and /btw.",
+            truncate_display_width("   odyssey coding harness", block_w),
             theme.muted(),
         )));
-    } else {
-        for entry in &app.transcript {
-            render_entry(
-                entry,
-                theme,
-                max_w,
-                app.expanded_details,
-                app.show_thinking,
-                &mut lines,
-            );
+        lines.push(Line::default());
+        for (k, v) in [
+            ("ws", ws_val.as_str()),
+            ("model", model_val.as_str()),
+            ("keys", shortcuts_val),
+        ] {
+            let val_max = block_w.saturating_sub(8);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{k:<7}"), theme.subtle()),
+                Span::styled(truncate_display_width(v, val_max), theme.muted()),
+            ]));
         }
+    } else {
+        let left_label = "◆  athena";
+        let right_ver = format!("v{}", app.version);
+        let pad = block_w
+            .saturating_sub(display_width(left_label) + display_width(&right_ver))
+            .max(2);
+        lines.push(Line::from(vec![
+            Span::styled("◆  ", theme.accent_bold()),
+            Span::styled("athena", theme.strong_bold()),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(right_ver, theme.subtle()),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "   odyssey coding harness",
+            theme.muted(),
+        )));
+        lines.push(Line::default());
+        let val_max = block_w.saturating_sub(12);
+        for (k, v, st) in [
+            ("workspace", ws_val.as_str(), theme.text()),
+            ("model", model_val.as_str(), theme.text()),
+            ("shortcuts", shortcuts_val, theme.muted()),
+        ] {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{k:<12}"), theme.subtle()),
+                Span::styled(truncate_display_width(v, val_max), st),
+            ]));
+        }
+    }
+
+    if let Some(ref alert) = app.missing_api_key_hint {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_display_width(&format!("▲  {alert}"), block_w),
+            theme.warning(),
+        )));
+    }
+
+    let content_h = lines.len() as u16;
+    let top_pad = area.height.saturating_sub(content_h) / 3;
+    let x_pad = area.width.saturating_sub(block_w as u16) / 2;
+    let rect = Rect::new(
+        area.x.saturating_add(x_pad),
+        area.y.saturating_add(top_pad),
+        (block_w as u16).min(area.width.saturating_sub(x_pad)),
+        content_h.min(area.height.saturating_sub(top_pad)),
+    );
+    frame.render_widget(Paragraph::new(lines), rect);
+}
+
+fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp, theme: &Theme) {
+    if app.transcript.is_empty() {
+        app.last_transcript_height = area.height as usize;
+        app.last_content_lines = 0;
+        app.scroll_from_bottom = 0;
+        render_welcome(frame, area, app, theme);
+        return;
+    }
+
+    let max_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for entry in &app.transcript {
+        render_entry(
+            entry,
+            theme,
+            max_w,
+            app.expanded_details,
+            app.show_thinking,
+            &mut lines,
+        );
     }
 
     let total_lines = lines.len();
@@ -397,8 +521,8 @@ fn render_entry(
         }
         TranscriptEntry::NodeBanner { label } => {
             out.push(Line::from(vec![
-                Span::styled("  ◆ ", theme.brand_bold()),
-                Span::styled(label.clone(), theme.brand_bold()),
+                Span::styled("  ◆ ", theme.accent_bold()),
+                Span::styled(label.clone(), theme.strong_bold()),
             ]));
         }
         TranscriptEntry::Thinking { text } => {
@@ -1091,9 +1215,9 @@ fn render_hitl_card(
     };
 
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::TOP)
         .border_style(border_style)
+        .style(theme.surface_bg())
         .title(Span::styled(
             title,
             border_style.add_modifier(Modifier::BOLD),
@@ -1197,7 +1321,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
             "Type a message, @ to mention files/folders/symbols, or / for commands…"
         };
         (
-            vec![Line::from(Span::styled(placeholder, theme.muted()))],
+            vec![Line::from(Span::styled(placeholder, theme.subtle()))],
             0usize,
             0usize,
         )
@@ -1249,7 +1373,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
     } else {
         format!(" Enter send · @ context · / cmd · Ctrl+O details · {mouse_hint} · Ctrl+C")
     };
-    frame.render_widget(Paragraph::new(Span::styled(text, theme.muted())), area);
+    frame.render_widget(Paragraph::new(Span::styled(text, theme.subtle())), area);
 }
 
 fn render_autocomplete_popup(
@@ -1292,17 +1416,17 @@ fn render_autocomplete_popup(
     for (vis_i, item) in slice.iter().enumerate() {
         let is_sel = start + vis_i == popup.selected;
         let bg_style = if is_sel {
-            Style::default().bg(theme.select_bg)
+            theme.selected_bg()
         } else {
             Style::default().bg(theme.overlay_bg)
         };
         let p_style = if is_sel {
-            theme.accent_bold().bg(theme.select_bg)
+            theme.accent_bold().bg(theme.bg_selected)
         } else {
-            theme.text().bg(theme.overlay_bg)
+            theme.accent_soft().bg(theme.overlay_bg)
         };
         let s_style = theme.muted().bg(if is_sel {
-            theme.select_bg
+            theme.bg_selected
         } else {
             theme.overlay_bg
         });
@@ -1368,7 +1492,7 @@ fn render_resume_overlay(
                 w.saturating_sub(4) as usize,
             );
             let st = if is_sel {
-                theme.accent_bold().bg(theme.select_bg)
+                theme.accent_bold().bg(theme.bg_selected)
             } else {
                 theme.text()
             };
@@ -1381,7 +1505,7 @@ fn render_resume_overlay(
         .border_type(BorderType::Rounded)
         .border_style(theme.border_focus())
         .style(Style::default().bg(theme.overlay_bg))
-        .title(Span::styled(title, theme.brand_bold()));
+        .title(Span::styled(title, theme.strong_bold()));
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
@@ -1442,7 +1566,7 @@ fn render_ext_overlay(
                 item.id, badge, item.est_context_tokens, item.description
             );
             let st = if is_sel {
-                theme.accent_bold().bg(theme.select_bg)
+                theme.accent_bold().bg(theme.bg_selected)
             } else {
                 theme.text()
             };
@@ -1452,11 +1576,11 @@ fn render_ext_overlay(
 
     lines.push(Line::from(Span::styled(
         "─".repeat(w.saturating_sub(2) as usize),
-        theme.muted(),
+        theme.border(),
     )));
     if let Some(sel) = state.selected_item() {
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", sel.name), theme.accent_bold()),
+            Span::styled(format!(" {} ", sel.name), theme.accent_soft_bold()),
             Span::styled(
                 format!(
                     "· {} · ~{} est. tokens",
@@ -1521,10 +1645,18 @@ mod tests {
     use tokio::sync::oneshot;
 
     fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
+        render_to_string_with_theme(app, width, height, &Theme::odyssey())
+    }
+
+    fn render_to_string_with_theme(
+        app: &mut TuiApp,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+    ) -> String {
         let backend = TestBackend::new(width, height);
         let mut term = Terminal::new(backend).expect("term");
-        let theme = Theme::dark();
-        term.draw(|f| draw(f, app, &theme)).expect("draw");
+        term.draw(|f| draw(f, app, theme)).expect("draw");
         let buf = term.backend().buffer();
         let mut out = String::new();
         for y in 0..height {
@@ -2030,5 +2162,71 @@ mod tests {
             err_line.contains('…'),
             "expected middle error truncation ellipsis, got: {err_line:?}"
         );
+    }
+
+    #[test]
+    fn welcome_screen_is_minimal_unboxed_responsive_and_disappears_after_first_message() {
+        let mut app = make_app();
+        app.missing_api_key_hint = Some("Missing OPENROUTER_API_KEY — run /setup".into());
+
+        for (w, h) in [(80, 24), (140, 40), (52, 20)] {
+            let screen = render_to_string(&mut app, w, h);
+            let lines: Vec<&str> = screen.lines().collect();
+            // Transcript zone sits between header (lines 0..2) and composer (last 4 lines).
+            let welcome_zone = lines[2..lines.len().saturating_sub(4)].join("\n");
+            assert!(
+                welcome_zone.contains("◆") && welcome_zone.contains("athena"),
+                "missing welcome title at {w}x{h}:\n{welcome_zone}"
+            );
+            assert!(
+                welcome_zone.contains("odyssey coding harness"),
+                "missing tagline at {w}x{h}:\n{welcome_zone}"
+            );
+            assert!(
+                welcome_zone.contains("OPENROUTER_API_KEY"),
+                "missing conditional key alert at {w}x{h}:\n{welcome_zone}"
+            );
+            assert!(
+                !welcome_zone.contains('╭') && !welcome_zone.contains('╰'),
+                "welcome block must have zero box-drawing borders at {w}x{h}:\n{welcome_zone}"
+            );
+            // Fresh empty session top bar must omit unused token line ("0 tok").
+            assert!(
+                !lines[1].contains("0 tok"),
+                "top bar should omit usage line when empty at {w}x{h}:\n{}",
+                lines[..3].join("\n")
+            );
+        }
+
+        // Welcome disappears automatically once transcript contains a message,
+        // and header shows token line once session usage > 0.
+        app.transcript.push(TranscriptEntry::User {
+            text: "hello".into(),
+            chips: Vec::new(),
+        });
+        app.session_usage.total.input = 4200;
+        let active = render_to_string(&mut app, 100, 24);
+        assert!(
+            !active.contains("odyssey coding harness"),
+            "welcome should disappear once transcript is non-empty:\n{active}"
+        );
+        assert!(
+            active.contains("4.2k tok"),
+            "top bar should show usage line once tokens > 0:\n{active}"
+        );
+    }
+
+    #[test]
+    fn odyssey_light_paints_warm_cream_canvas_background() {
+        let mut app = make_app();
+        let theme = Theme::odyssey_light();
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).expect("term");
+        term.draw(|f| draw(f, &mut app, &theme)).expect("draw");
+        let cell = &term.backend().buffer()[(40, 12)];
+        assert_eq!(cell.bg, ratatui::style::Color::Rgb(246, 242, 233));
+        // Also verify `render_to_string_with_theme` works cleanly with odyssey-light.
+        let s = render_to_string_with_theme(&mut app, 80, 24, &theme);
+        assert!(s.contains("odyssey coding harness"));
     }
 }

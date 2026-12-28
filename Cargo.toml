@@ -16,6 +16,7 @@ members = [
     "crates/athena-cli",
     "examples/rust-tool-plugin",
 ]
+exclude = ["apps/agent-window/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

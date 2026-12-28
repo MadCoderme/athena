@@ -90,6 +90,9 @@ impl<'a> MdBuilder<'a> {
         };
         if self.strong {
             s = s.add_modifier(Modifier::BOLD);
+            if !self.theme.no_color && self.blockquote_depth == 0 && self.link_url.is_none() {
+                s = s.fg(self.theme.accent_soft);
+            }
         }
         if self.emphasis {
             s = s.add_modifier(Modifier::ITALIC);
@@ -373,23 +376,23 @@ impl<'a> MdBuilder<'a> {
                     HeadingLevel::H1 => {
                         self.lines.push(Line::from(Span::styled(
                             trimmed.clone(),
-                            self.theme.brand_bold(),
+                            self.theme.accent_soft_bold(),
                         )));
                         let ul_len = trimmed.chars().count().clamp(4, self.width.min(60));
                         self.lines.push(Line::from(Span::styled(
                             "━".repeat(ul_len),
-                            Style::default().fg(self.theme.brand),
+                            self.theme.border(),
                         )));
                     }
                     HeadingLevel::H2 => {
-                        self.lines
-                            .push(Line::from(Span::styled(trimmed, self.theme.accent_bold())));
-                    }
-                    _ => {
                         self.lines.push(Line::from(Span::styled(
                             trimmed,
-                            self.theme.text().add_modifier(Modifier::BOLD),
+                            self.theme.accent_soft_bold(),
                         )));
+                    }
+                    _ => {
+                        self.lines
+                            .push(Line::from(Span::styled(trimmed, self.theme.strong_bold())));
                     }
                 }
                 self.need_blank = true;
@@ -412,7 +415,7 @@ impl<'a> MdBuilder<'a> {
                 if !lang.is_empty() {
                     self.lines.push(Line::from(Span::styled(
                         lang.clone(),
-                        self.theme.muted().add_modifier(Modifier::ITALIC),
+                        self.theme.subtle().add_modifier(Modifier::ITALIC),
                     )));
                 }
                 let trimmed_body = body.strip_suffix('\n').unwrap_or(&body);
@@ -666,7 +669,7 @@ fn render_table_lines(table: &TableBuf, theme: &Theme) -> Vec<Line<'static>> {
                 _ => format!("{txt}{}", " ".repeat(pad)),
             };
             let cell_style = if header {
-                theme.accent_bold()
+                theme.accent_soft_bold()
             } else {
                 theme.text()
             };
