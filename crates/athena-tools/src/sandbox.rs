@@ -312,6 +312,7 @@ impl ToolPlugin for SandboxPromoteTool {
             content: summary,
             is_error: false,
             diffs: promoted.diffs,
+            attachments: Vec::new(),
         })
     }
 }

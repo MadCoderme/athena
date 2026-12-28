@@ -29,7 +29,19 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp, theme: &Theme) {
             || app.status_toast.is_some(),
     );
     let hitl_h: u16 = docked_hitl_height(app, area.height);
-    let composer_inner_h = (app.composer.line_count() as u16).clamp(1, 6);
+    let composer_inner_w = area.width.saturating_sub(4).max(1) as usize;
+    let composer_inner_h =
+        if app.composer.is_empty() && app.hitl_input_mode == HitlInputMode::Shortcuts {
+            1
+        } else {
+            let (vis_lines, _, _) = wrap_composer_lines(
+                &app.composer.lines,
+                app.composer.cursor_row,
+                app.composer.cursor_col,
+                composer_inner_w,
+            );
+            (vis_lines.len() as u16).clamp(1, 6)
+        };
     let composer_h = composer_inner_h + 2; // top & bottom border
 
     let chunks = Layout::default()
@@ -139,7 +151,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
     } else {
         format!("${cost:.3}")
     };
-    let line2 = Line::from(vec![
+    let mut line2_spans = vec![
         Span::raw("   "),
         Span::styled(format!("session: {}", app.session_id), theme.muted()),
         Span::styled("  ·  ", theme.muted()),
@@ -149,7 +161,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
         ),
         Span::styled("  ·  ", theme.muted()),
         Span::styled(cost_text, theme.success()),
-    ]);
+    ];
+    if !app.mouse_capture {
+        line2_spans.push(Span::raw("   "));
+        line2_spans.push(Span::styled(
+            "[mouse: select]",
+            theme.warning().add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line2 = Line::from(line2_spans);
 
     let block = Block::default()
         .borders(Borders::BOTTOM)
@@ -215,6 +235,107 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp, theme: &Th
     }
 }
 
+fn wrap_text_to_width(text: &str, max_width: usize) -> Vec<String> {
+    let width = max_width.max(8);
+    let mut wrapped = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        let mut rest = raw_line;
+        while !rest.is_empty() {
+            let char_count = rest.chars().count();
+            if char_count <= width {
+                wrapped.push(rest.to_string());
+                break;
+            }
+            let chars: Vec<char> = rest.chars().collect();
+            let break_at = chars[..width]
+                .iter()
+                .rposition(|c| c.is_whitespace())
+                .filter(|&pos| pos > 0)
+                .unwrap_or(width);
+            let head: String = chars[..break_at].iter().collect();
+            wrapped.push(head.trim_end().to_string());
+
+            let mut next_idx = break_at;
+            while next_idx < chars.len() && chars[next_idx].is_whitespace() {
+                next_idx += 1;
+            }
+            let byte_off = rest
+                .char_indices()
+                .nth(next_idx)
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            rest = &rest[byte_off..];
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(String::new());
+    }
+    wrapped
+}
+
+fn display_width(s: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let target = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn shorten_display_paths(s: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return s.replace(&home, "~");
+    }
+    s.to_string()
+}
+
+fn push_user_tinted_line(
+    out: &mut Vec<Line<'static>>,
+    max_w: usize,
+    theme: &Theme,
+    content_spans: Vec<Span<'static>>,
+) {
+    let used: usize = content_spans
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum();
+    let target_w = max_w.max(20);
+    let pad = target_w.saturating_sub(used);
+    let mut spans = content_spans;
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), theme.user_surface()));
+    }
+    out.push(Line::from(spans));
+}
+
 fn render_entry(
     entry: &TranscriptEntry,
     theme: &Theme,
@@ -225,34 +346,56 @@ fn render_entry(
 ) {
     match entry {
         TranscriptEntry::User { text, chips } => {
+            // Unmistakable section anchor: blank line above, tinted surface, bold cyan left bar.
             out.push(Line::default());
-            for (i, l) in text.lines().enumerate() {
-                let mut spans = vec![Span::styled("  ┃ ", theme.accent_bold())];
-                if i == 0 {
-                    spans.push(Span::styled("you  ", theme.accent_bold()));
-                } else {
-                    spans.push(Span::raw("     "));
-                }
-                spans.push(Span::styled(
-                    l.to_string(),
-                    theme.text().add_modifier(Modifier::BOLD),
-                ));
-                out.push(Line::from(spans));
+            push_user_tinted_line(
+                out,
+                max_w,
+                theme,
+                vec![
+                    Span::styled("  ┃ ", theme.user_bar()),
+                    Span::styled("you", theme.user_label()),
+                ],
+            );
+            let content_w = max_w.saturating_sub(5).max(12);
+            for l in wrap_text_to_width(text, content_w) {
+                push_user_tinted_line(
+                    out,
+                    max_w,
+                    theme,
+                    vec![
+                        Span::styled("  ┃ ", theme.user_bar()),
+                        Span::styled(l, theme.user_surface().add_modifier(Modifier::BOLD)),
+                    ],
+                );
             }
             if !chips.is_empty() {
-                let mut chip_spans = vec![Span::styled("  ┃      ", theme.accent_bold())];
-                for (label, tok) in chips {
-                    chip_spans.push(Span::styled(
-                        format!(" {label} ~{}t ", format_tokens(*tok)),
-                        theme.pill(),
-                    ));
-                    chip_spans.push(Span::raw(" "));
+                let chip_line: String = chips
+                    .iter()
+                    .map(|(label, _)| {
+                        if label.starts_with('@') {
+                            label.clone()
+                        } else {
+                            format!("@{label}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                for l in wrap_text_to_width(&chip_line, content_w) {
+                    push_user_tinted_line(
+                        out,
+                        max_w,
+                        theme,
+                        vec![
+                            Span::styled("  ┃ ", theme.user_bar()),
+                            Span::styled(l, theme.user_muted()),
+                        ],
+                    );
                 }
-                out.push(Line::from(chip_spans));
             }
+            out.push(Line::default());
         }
         TranscriptEntry::NodeBanner { label } => {
-            out.push(Line::default());
             out.push(Line::from(vec![
                 Span::styled("  ◆ ", theme.brand_bold()),
                 Span::styled(label.clone(), theme.brand_bold()),
@@ -262,82 +405,148 @@ fn render_entry(
             if show_thinking || expanded {
                 for l in text.lines() {
                     out.push(Line::from(vec![
-                        Span::styled("  💭 ", theme.muted()),
+                        Span::styled("    💭 ", theme.muted()),
                         Span::styled(l.to_string(), theme.muted().add_modifier(Modifier::ITALIC)),
                     ]));
                 }
             }
         }
         TranscriptEntry::Assistant { text } => {
-            let rendered = render_markdown_lines(text, theme, max_w.saturating_sub(2));
+            let rendered = render_markdown_lines(text, theme, max_w.saturating_sub(4));
             for line in rendered {
-                let mut spans = vec![Span::raw("  ")];
+                let mut spans = vec![Span::raw("    ")];
                 spans.extend(line.spans);
                 out.push(Line::from(spans));
             }
         }
         TranscriptEntry::ToolBatch { parallel, tools } => {
-            let box_w = max_w.saturating_sub(4).clamp(24, 96);
-            let mode = if *parallel { "parallel" } else { "tool" };
-            let done_ms: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
-            let header_title = format!(" ⚙ {} {mode} ({done_ms}ms) ", tools.len());
-            let fill = box_w.saturating_sub(header_title.chars().count() + 1);
-            out.push(Line::from(Span::styled(
-                format!("  ┌─{header_title}{}┐", "─".repeat(fill)),
-                theme.border(),
-            )));
-            for t in tools {
-                let (mark, mark_style) = match t.ok {
-                    Some(true) => ("✓", theme.success()),
-                    Some(false) => ("✗", theme.error()),
-                    None => ("…", theme.warning()),
+            // Whisper-quiet, unboxed, collapsed by default.
+            let all_same_name = tools.len() > 1
+                && tools.iter().all(|t| t.name == tools[0].name)
+                && tools.iter().all(|t| t.ok.unwrap_or(true));
+            if *parallel && all_same_name && !expanded {
+                let name = &tools[0].name;
+                let total_ms: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
+                let args_joined: Vec<String> = tools
+                    .iter()
+                    .map(|t| t.args_preview.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let preview = if args_joined.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", args_joined.join(", "))
                 };
+                out.push(Line::from(vec![
+                    Span::styled("    · ", theme.muted()),
+                    Span::styled(format!("{name}{preview}"), theme.muted()),
+                    Span::styled(
+                        format!(" ({} parallel · {total_ms}ms)", tools.len()),
+                        theme.muted(),
+                    ),
+                ]));
+                return;
+            }
+
+            for t in tools {
                 let dur = t
                     .duration_ms
-                    .map(|d| format!(" ({d}ms)"))
+                    .map(|d| {
+                        if d >= 1_000 {
+                            format!(" ({:.1}s)", d as f64 / 1000.0)
+                        } else {
+                            format!(" ({d}ms)")
+                        }
+                    })
                     .unwrap_or_default();
-                let trunc = if t.truncated_chars > 0 {
-                    format!(" [clipped {}c]", t.truncated_chars)
-                } else {
-                    String::new()
-                };
-                let head_summary = if expanded {
-                    format!(" {}", t.args_preview)
-                } else {
-                    let first = t.summary.lines().next().unwrap_or("").trim();
-                    if first.is_empty() {
-                        format!(" {}", t.args_preview)
-                    } else {
-                        format!(" {first}")
-                    }
-                };
-                let mut spans = vec![
-                    Span::styled("  │ ", theme.border()),
-                    Span::styled(format!("{mark} "), mark_style),
-                    Span::styled(t.name.clone(), theme.text()),
-                    Span::styled(dur, theme.muted()),
-                    Span::styled(trunc, theme.warning()),
-                    Span::styled(head_summary, theme.muted()),
-                ];
-                // Keep within box width gracefully.
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                if used > max_w {
-                    spans.pop();
-                }
-                out.push(Line::from(spans));
-                if expanded && !t.summary.trim().is_empty() {
-                    for sline in t.summary.lines().take(6) {
+                let raw_args = shorten_display_paths(t.args_preview.trim());
+                let avail_cols = max_w.max(24);
+                match t.ok {
+                    Some(true) => {
+                        let suffix = format!("  ✓{dur}");
+                        let prefix_fixed = format!("    · {}", t.name);
+                        let fixed_w = display_width(&prefix_fixed) + display_width(&suffix);
+                        let args_budget = avail_cols.saturating_sub(fixed_w + 1);
+                        let args = if raw_args.is_empty() || args_budget < 4 {
+                            String::new()
+                        } else {
+                            format!(" {}", truncate_display_width(&raw_args, args_budget))
+                        };
                         out.push(Line::from(vec![
-                            Span::styled("  │     ", theme.border()),
-                            Span::styled(sline.to_string(), theme.muted()),
+                            Span::styled("    · ", theme.muted()),
+                            Span::styled(format!("{}{args}", t.name), theme.muted()),
+                            Span::styled(suffix, theme.muted()),
+                        ]));
+                    }
+                    Some(false) => {
+                        // Reserve fixed width for right-hand hint so trailing parens never clip!
+                        let right_hint = if avail_cols >= 96 {
+                            "  (Ctrl+O for details)"
+                        } else {
+                            "  (Ctrl+O)"
+                        };
+                        let right_w = display_width(right_hint);
+                        let base_prefix = format!("    · {}", t.name);
+                        let err_mark = "  ✗ ";
+                        let rem_for_args_and_err = avail_cols.saturating_sub(
+                            display_width(&base_prefix) + display_width(err_mark) + right_w,
+                        );
+                        let max_args_w = (rem_for_args_and_err / 3).min(28);
+                        let args = if raw_args.is_empty() || max_args_w < 6 {
+                            String::new()
+                        } else {
+                            format!(" {}", truncate_display_width(&raw_args, max_args_w))
+                        };
+                        let err_budget = rem_for_args_and_err
+                            .saturating_sub(display_width(&args))
+                            .max(4);
+                        let first = t.summary.lines().next().unwrap_or("failed").trim();
+                        let short_err =
+                            truncate_display_width(&shorten_display_paths(first), err_budget);
+                        out.push(Line::from(vec![
+                            Span::styled("    · ", theme.muted()),
+                            Span::styled(format!("{}{args}", t.name), theme.muted()),
+                            Span::styled(
+                                format!("{err_mark}{short_err}{right_hint}"),
+                                theme.error(),
+                            ),
+                        ]));
+                    }
+                    None => {
+                        let suffix = "  …";
+                        let prefix_fixed = format!("    · {}", t.name);
+                        let args_budget = avail_cols.saturating_sub(
+                            display_width(&prefix_fixed) + display_width(suffix) + 1,
+                        );
+                        let args = if raw_args.is_empty() || args_budget < 4 {
+                            String::new()
+                        } else {
+                            format!(" {}", truncate_display_width(&raw_args, args_budget))
+                        };
+                        out.push(Line::from(vec![
+                            Span::styled("    · ", theme.muted()),
+                            Span::styled(format!("{}{args}", t.name), theme.muted()),
+                            Span::styled(suffix, theme.warning()),
                         ]));
                     }
                 }
+                if expanded {
+                    if !t.summary.trim().is_empty() {
+                        for sline in t.summary.lines().take(12) {
+                            out.push(Line::from(vec![
+                                Span::styled("      │ ", theme.border()),
+                                Span::styled(sline.to_string(), theme.muted()),
+                            ]));
+                        }
+                    }
+                    if t.truncated_chars > 0 {
+                        out.push(Line::from(Span::styled(
+                            format!("      │ [clipped {} chars]", t.truncated_chars),
+                            theme.warning(),
+                        )));
+                    }
+                }
             }
-            out.push(Line::from(Span::styled(
-                format!("  └{}┘", "─".repeat(box_w + 1)),
-                theme.border(),
-            )));
         }
         TranscriptEntry::Diff {
             path,
@@ -345,41 +554,68 @@ fn render_entry(
             added,
             removed,
         } => {
-            let box_w = max_w.saturating_sub(4).clamp(24, 96);
-            let hdr = format!(" diff {path} (+{added} / -{removed}) ");
-            let fill = box_w.saturating_sub(hdr.chars().count() + 1);
-            out.push(Line::from(vec![
-                Span::styled("  ╭─", theme.border()),
-                Span::styled(hdr, theme.accent_bold()),
-                Span::styled(format!("{}╮", "─".repeat(fill)), theme.border()),
-            ]));
-            let limit = if expanded { 80 } else { 24 };
-            for (count, dl) in unified_diff.lines().enumerate() {
-                if count >= limit {
+            // Minimal unboxed diff: inline slim gutter for small edits (<= 12 changed lines),
+            // single collapsed line for large diffs/files unless Ctrl+O is expanded.
+            let total_changed = added + removed;
+            let verb = if *removed == 0 && total_changed > 12 {
+                "write_file"
+            } else {
+                "edit_file"
+            };
+            if total_changed > 12 && !expanded {
+                let stats = if *removed == 0 {
+                    format!("+{added} lines")
+                } else {
+                    format!("+{added} -{removed} lines")
+                };
+                out.push(Line::from(vec![
+                    Span::styled("    · ", theme.muted()),
+                    Span::styled(format!("{verb} {path}  "), theme.muted()),
+                    Span::styled(stats, theme.success()),
+                    Span::styled("  (Ctrl+O to expand)", theme.muted()),
+                ]));
+                return;
+            }
+
+            let mut header_spans = vec![
+                Span::styled("    · ", theme.muted()),
+                Span::styled(format!("{verb} {path}  "), theme.muted()),
+                Span::styled(format!("+{added}"), theme.success()),
+            ];
+            if *removed > 0 || *added == 0 {
+                header_spans.push(Span::raw(" "));
+                header_spans.push(Span::styled(format!("-{removed}"), theme.error()));
+            }
+            out.push(Line::from(header_spans));
+
+            let limit = if expanded { 80 } else { 16 };
+            let mut shown = 0usize;
+            for dl in unified_diff.lines() {
+                if !expanded
+                    && (dl.starts_with("---") || dl.starts_with("+++") || dl.starts_with("@@"))
+                {
+                    continue;
+                }
+                if shown >= limit {
                     out.push(Line::from(Span::styled(
-                        "  │  … (press Ctrl+O to expand full diff)",
+                        "      │ … (Ctrl+O to expand full diff)",
                         theme.muted(),
                     )));
                     break;
                 }
                 let style = if dl.starts_with('+') && !dl.starts_with("+++") {
-                    theme.diff_add()
+                    theme.success()
                 } else if dl.starts_with('-') && !dl.starts_with("---") {
-                    theme.diff_rem()
-                } else if dl.starts_with("@@") {
-                    Style::default().fg(theme.accent)
+                    theme.error()
                 } else {
                     theme.muted()
                 };
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", theme.border()),
+                    Span::styled("      │ ", theme.border()),
                     Span::styled(dl.to_string(), style),
                 ]));
+                shown += 1;
             }
-            out.push(Line::from(Span::styled(
-                format!("  ╰{}╯", "─".repeat(box_w + 1)),
-                theme.border(),
-            )));
         }
         TranscriptEntry::Verifier {
             command,
@@ -387,25 +623,29 @@ fn render_entry(
             already_verified,
             minified_output,
         } => {
+            // Passing verifiers are rolled into the single quiet end-of-turn footer.
+            if *passed && !expanded {
+                return;
+            }
             let (mark, st) = if *passed {
                 ("✓", theme.success())
             } else {
                 ("✗", theme.error())
             };
             let note = if *already_verified {
-                " (already verified in turn)"
+                " (already verified)"
             } else {
                 ""
             };
             out.push(Line::from(vec![
-                Span::styled(format!("  {mark} verify  "), st),
-                Span::styled(command.clone(), theme.text()),
+                Span::styled(format!("    {mark} verify  "), st),
+                Span::styled(command.clone(), theme.muted()),
                 Span::styled(note, theme.muted()),
             ]));
             if !*passed && !minified_output.trim().is_empty() {
                 for l in minified_output.lines().take(10) {
                     out.push(Line::from(Span::styled(
-                        format!("      {l}"),
+                        format!("      │ {l}"),
                         theme.error(),
                     )));
                 }
@@ -413,29 +653,31 @@ fn render_entry(
         }
         TranscriptEntry::Timing { line } => {
             if expanded {
-                out.push(Line::from(Span::styled(format!("  {line}"), theme.muted())));
+                out.push(Line::from(Span::styled(
+                    format!("    {line}"),
+                    theme.muted(),
+                )));
             }
         }
         TranscriptEntry::BtwCard { question, answer } => {
-            let box_w = max_w.saturating_sub(4).clamp(24, 96);
-            let hdr = format!(" btw: {question} ");
-            let fill = box_w.saturating_sub(hdr.chars().count() + 1);
+            // Slim left-bar ephemeral note, zero outer box.
             out.push(Line::default());
             out.push(Line::from(vec![
-                Span::styled("  ╭─", theme.border_focus()),
-                Span::styled(hdr, theme.accent_bold()),
-                Span::styled(format!("{}╮", "─".repeat(fill)), theme.border_focus()),
+                Span::styled("  ┃ ", theme.accent_bold()),
+                Span::styled("btw  ", theme.accent_bold()),
+                Span::styled(question.clone(), theme.text()),
             ]));
-            for ml in render_markdown_lines(answer, theme, box_w.saturating_sub(2)) {
+            for ml in render_markdown_lines(answer, theme, max_w.saturating_sub(4)) {
                 let mut spans = vec![Span::styled("  │ ", theme.border_focus())];
                 spans.extend(ml.spans);
                 out.push(Line::from(spans));
             }
-            let foot = " ephemeral · not in context ";
-            let ffill = box_w.saturating_sub(foot.chars().count() + 1);
             out.push(Line::from(vec![
-                Span::styled(format!("  ╰{}", "─".repeat(ffill)), theme.border_focus()),
-                Span::styled(format!("{foot}─╯"), theme.muted()),
+                Span::styled("  │ ", theme.border_focus()),
+                Span::styled(
+                    "(ephemeral · not in context)",
+                    theme.muted().add_modifier(Modifier::ITALIC),
+                ),
             ]));
         }
         TranscriptEntry::Notice { text, level } => {
@@ -447,10 +689,11 @@ fn render_entry(
             out.push(Line::from(Span::styled(format!("  {text}"), st)));
         }
         TranscriptEntry::TurnHud {
-            route,
+            route: _,
+            verifiers,
             turn_secs,
             turn_tokens,
-            session_tokens,
+            session_tokens: _,
             cache_pct,
             cost_usd,
             baseline_cost_usd,
@@ -465,23 +708,29 @@ fn render_entry(
             } else {
                 format!("${cost_usd:.3}")
             };
-            out.push(Line::default());
-            out.push(Line::from(vec![
-                Span::styled("  [athena] ", theme.brand_bold()),
-                Span::styled(route.clone(), theme.muted()),
-            ]));
-            out.push(Line::from(vec![
-                Span::raw("           "),
-                Span::styled(
-                    format!(
-                        "turn: {turn_secs:.1}s · {} tok ({cache_pct:.0}% cached) | session: {} tok | ",
-                        format_tokens(*turn_tokens),
-                        format_tokens(*session_tokens)
-                    ),
-                    theme.muted(),
+            let mut spans = vec![Span::raw("    ")];
+            if !verifiers.is_empty() {
+                let all_ok = verifiers.iter().all(|(_, ok)| *ok);
+                let (mark, st) = if all_ok {
+                    ("✓", theme.success())
+                } else {
+                    ("✗", theme.error())
+                };
+                let names: Vec<String> = verifiers.iter().map(|(n, _)| n.clone()).collect();
+                spans.push(Span::styled(format!("{mark} verify  "), st));
+                spans.push(Span::styled(names.join(" · "), theme.muted()));
+                spans.push(Span::styled("   ·   ", theme.muted()));
+            }
+            spans.push(Span::styled(
+                format!(
+                    "{} tok ({cache_pct:.0}% cached) · {turn_secs:.1}s · ",
+                    format_tokens(*turn_tokens)
                 ),
-                Span::styled(cost_str, theme.success()),
-            ]));
+                theme.muted(),
+            ));
+            spans.push(Span::styled(cost_str, theme.muted()));
+            out.push(Line::default());
+            out.push(Line::from(spans));
         }
     }
 }
@@ -856,6 +1105,56 @@ fn render_hitl_card(
     );
 }
 
+fn wrap_composer_lines(
+    lines: &[String],
+    cursor_row: usize,
+    cursor_col: usize,
+    width: usize,
+) -> (Vec<String>, usize, usize) {
+    let w = width.max(1);
+    let mut vis_lines = Vec::new();
+    let mut vis_cursor_row = 0usize;
+    let mut vis_cursor_col = 0usize;
+
+    for (row_idx, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            if row_idx == cursor_row {
+                vis_cursor_row = vis_lines.len();
+                vis_cursor_col = 0;
+            }
+            vis_lines.push(String::new());
+            continue;
+        }
+
+        let start_vis_row = vis_lines.len();
+        let mut offset = 0usize;
+        while offset < chars.len() {
+            let end = (offset + w).min(chars.len());
+            let chunk: String = chars[offset..end].iter().collect();
+            vis_lines.push(chunk);
+            offset = end;
+        }
+
+        if row_idx == cursor_row {
+            let clamped_col = cursor_col.min(chars.len());
+            if clamped_col == chars.len() && chars.len() % w == 0 && chars.len() >= w {
+                vis_lines.push(String::new());
+                vis_cursor_row = vis_lines.len() - 1;
+                vis_cursor_col = 0;
+            } else {
+                vis_cursor_row = start_vis_row + (clamped_col / w);
+                vis_cursor_col = clamped_col % w;
+            }
+        }
+    }
+
+    if vis_lines.is_empty() {
+        vis_lines.push(String::new());
+    }
+    (vis_lines, vis_cursor_row, vis_cursor_col)
+}
+
 fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
     let border_style =
         if app.pending_hitl.is_some() && app.hitl_input_mode != HitlInputMode::Shortcuts {
@@ -879,51 +1178,76 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
         .title(Span::styled(title, border_style));
 
     let mut inner = block.inner(area);
-    inner.x += 2;
+    let pad_left = 1u16.min(inner.width);
+    let pad_right = 1u16.min(inner.width.saturating_sub(pad_left));
+    inner.x = inner.x.saturating_add(pad_left);
+    inner.width = inner.width.saturating_sub(pad_left + pad_right);
     frame.render_widget(block, area);
 
-    let max_vis = inner.height as usize;
-    let total_lines = app.composer.lines.len();
-    let scroll_top = app
-        .composer
-        .cursor_row
-        .saturating_sub(max_vis.saturating_sub(1))
-        .min(total_lines.saturating_sub(max_vis));
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    let lines: Vec<Line<'static>> =
-        if app.composer.is_empty() && app.hitl_input_mode == HitlInputMode::Shortcuts {
-            let placeholder = if app.is_busy {
-                "Type guidance to steer mid-run, /steer! to interrupt, or /btw <question>…"
-            } else {
-                "Type a message, @ to mention files/folders/symbols, or / for commands…"
-            };
-            vec![Line::from(Span::styled(placeholder, theme.muted()))]
+    let max_vis = inner.height as usize;
+    let is_placeholder = app.composer.is_empty() && app.hitl_input_mode == HitlInputMode::Shortcuts;
+    let (lines, vis_cursor_row, vis_cursor_col) = if is_placeholder {
+        let placeholder = if app.is_busy {
+            "Type guidance to steer mid-run, /steer! to interrupt, or /btw <question>…"
         } else {
-            app.composer
-                .lines
-                .iter()
-                .skip(scroll_top)
-                .take(max_vis)
-                .map(|l| Line::from(Span::styled(l.clone(), theme.text())))
-                .collect()
+            "Type a message, @ to mention files/folders/symbols, or / for commands…"
         };
+        (
+            vec![Line::from(Span::styled(placeholder, theme.muted()))],
+            0usize,
+            0usize,
+        )
+    } else {
+        let (vis_lines, vrow, vcol) = wrap_composer_lines(
+            &app.composer.lines,
+            app.composer.cursor_row,
+            app.composer.cursor_col,
+            inner.width as usize,
+        );
+        let total_lines = vis_lines.len();
+        let scroll_top = vrow
+            .saturating_sub(max_vis.saturating_sub(1))
+            .min(total_lines.saturating_sub(max_vis));
+        let rendered: Vec<Line<'static>> = vis_lines
+            .into_iter()
+            .skip(scroll_top)
+            .take(max_vis)
+            .map(|l| Line::from(Span::styled(l, theme.text())))
+            .collect();
+        (rendered, vrow.saturating_sub(scroll_top), vcol)
+    };
     frame.render_widget(Paragraph::new(lines), inner);
 
-    // Position terminal cursor cleanly inside the composer box.
+    // Position terminal cursor strictly inside the composer inner rect.
     if app.resume_overlay.is_none()
         && (app.pending_hitl.is_none() || app.hitl_input_mode != HitlInputMode::Shortcuts)
     {
-        let cy = inner.y + app.composer.cursor_row.saturating_sub(scroll_top) as u16;
-        let cx = inner.x + (app.composer.cursor_col as u16).min(inner.width.saturating_sub(1));
+        let cy = inner
+            .y
+            .saturating_add(vis_cursor_row as u16)
+            .min(inner.bottom().saturating_sub(1));
+        let cx = inner
+            .x
+            .saturating_add(vis_cursor_col as u16)
+            .min(inner.right().saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp, theme: &Theme) {
-    let text = if app.expanded_details {
-        " Enter send · Shift+Enter newline · @ context · / cmd · Ctrl+O hide details · Ctrl+C cancel"
+    let mouse_hint = if app.mouse_capture {
+        "Shift+Drag select · Alt+M mouse"
     } else {
-        " Enter send · Shift+Enter newline · @ context · / cmd · Ctrl+O details · PgUp/Dn scroll · Ctrl+C"
+        "Drag to select · Alt+M scroll"
+    };
+    let text = if app.expanded_details {
+        format!(" Enter send · @ context · / cmd · Ctrl+O hide · {mouse_hint} · Ctrl+C cancel")
+    } else {
+        format!(" Enter send · @ context · / cmd · Ctrl+O details · {mouse_hint} · Ctrl+C")
     };
     frame.render_widget(Paragraph::new(Span::styled(text, theme.muted())), area);
 }
@@ -1317,9 +1641,217 @@ mod tests {
 
         let wide = render_to_string(&mut app, 160, 50);
         assert!(wide.contains("Summary"), "got:\n{wide}");
-        assert!(wide.contains("╭─ ts"), "got:\n{wide}");
-        assert!(wide.contains("diff src/app.ts"), "got:\n{wide}");
+        assert!(wide.contains("ts"), "got:\n{wide}");
+        assert!(wide.contains("│ const ok = true;"), "got:\n{wide}");
+        assert!(wide.contains("· edit_file src/app.ts"), "got:\n{wide}");
+        assert!(
+            !wide.contains("╭─ ts"),
+            "code block should be unboxed:\n{wide}"
+        );
+        assert!(!wide.contains("╭─ diff"), "diff should be unboxed:\n{wide}");
         assert!(wide.contains("Permission Required"), "got:\n{wide}");
+    }
+
+    #[test]
+    fn minimal_transcript_hierarchy_and_ctrl_o_expand_render_cleanly() {
+        use crate::tui::app::ToolItemState;
+
+        let mut app = make_app();
+        app.transcript.push(TranscriptEntry::User {
+            text: "Add webhook notifications".into(),
+            chips: vec![("@src/app.ts".into(), 420), ("@src/routes/".into(), 800)],
+        });
+        app.transcript.push(TranscriptEntry::NodeBanner {
+            label: "athena".into(),
+        });
+        app.transcript.push(TranscriptEntry::Assistant {
+            text: "I'll add HMAC signing and tests.".into(),
+        });
+        app.transcript.push(TranscriptEntry::ToolBatch {
+            parallel: true,
+            tools: vec![
+                ToolItemState {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    args_preview: "src/types.ts".into(),
+                    duration_ms: Some(1),
+                    truncated_chars: 0,
+                    ok: Some(true),
+                    summary: "read 40 lines".into(),
+                },
+                ToolItemState {
+                    call_id: "c2".into(),
+                    name: "read_file".into(),
+                    args_preview: "src/store.ts".into(),
+                    duration_ms: Some(1),
+                    truncated_chars: 0,
+                    ok: Some(true),
+                    summary: "read 80 lines".into(),
+                },
+            ],
+        });
+        // Small inline diff (<= 12 changed lines)
+        app.transcript.push(TranscriptEntry::Diff {
+            path: "src/types.ts".into(),
+            unified_diff: "@@ -1 +1,2 @@\n+export interface Hook {}\n".into(),
+            added: 2,
+            removed: 0,
+        });
+        // Large diff (> 12 changed lines) -> collapsed by default
+        app.transcript.push(TranscriptEntry::Diff {
+            path: "tests/webhook.test.ts".into(),
+            unified_diff: (0..20)
+                .map(|i| format!("+line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            added: 20,
+            removed: 0,
+        });
+        app.transcript.push(TranscriptEntry::BtwCard {
+            question: "why HMAC?".into(),
+            answer: "Exact raw body verification.".into(),
+        });
+        app.transcript.push(TranscriptEntry::TurnHud {
+            route: "coder ─► verify".into(),
+            verifiers: vec![("tsc".into(), true), ("vitest".into(), true)],
+            turn_secs: 11.4,
+            turn_tokens: 14_200,
+            session_tokens: 14_200,
+            cache_pct: 79.0,
+            cost_usd: 0.0,
+            baseline_cost_usd: 0.0,
+            baseline_label: "sonnet".into(),
+        });
+
+        let collapsed_80 = render_to_string(&mut app, 80, 24);
+        assert!(collapsed_80.contains("┃ you"), "got:\n{collapsed_80}");
+        let collapsed_140 = render_to_string(&mut app, 140, 40);
+        assert!(collapsed_140.contains("┃ you"), "got:\n{collapsed_140}");
+        assert!(
+            collapsed_140.contains("Add webhook notifications"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            collapsed_140.contains("@src/app.ts  @src/routes/"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(collapsed_140.contains("◆ athena"), "got:\n{collapsed_140}");
+        assert!(
+            collapsed_140.contains("· read_file src/types.ts, src/store.ts (2 parallel · 2ms)"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            collapsed_140.contains("· edit_file src/types.ts  +2"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            collapsed_140.contains("│ +export interface Hook {}"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            collapsed_140
+                .contains("· write_file tests/webhook.test.ts  +20 lines  (Ctrl+O to expand)"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            !collapsed_140.contains("┌─ ⚙"),
+            "tool boxes must be removed:\n{collapsed_140}"
+        );
+        assert!(collapsed_140.contains("┃ btw"), "got:\n{collapsed_140}");
+        assert!(
+            collapsed_140.contains("ephemeral · not in context"),
+            "got:\n{collapsed_140}"
+        );
+        assert!(
+            collapsed_140.contains("✓ verify  tsc · vitest"),
+            "got:\n{collapsed_140}"
+        );
+
+        // Ctrl+O expanded mode reveals full details & large diff lines.
+        app.expanded_details = true;
+        let expanded_140 = render_to_string(&mut app, 140, 45);
+        assert!(
+            expanded_140.contains("+line 0"),
+            "expanded mode should show large diff:\n{expanded_140}"
+        );
+        assert!(
+            expanded_140.contains("read 40 lines"),
+            "expanded mode should show tool summary:\n{expanded_140}"
+        );
+    }
+
+    #[test]
+    fn long_user_message_and_chips_wrap_cleanly_at_narrow_width() {
+        let mut app = make_app();
+        let long_prompt = "Build a complete webhook delivery service with HMAC-SHA256 signing, exponential backoff retries, dead-letter queue persistence, and integration tests covering superlongunbrokenidentifierpath/src/services/webhooks/delivery_engine_v2.ts end to end.";
+        app.transcript.push(TranscriptEntry::User {
+            text: long_prompt.into(),
+            chips: vec![
+                ("@src/services/webhookService.ts".into(), 500),
+                ("@src/routes/webhookRoutes.ts".into(), 420),
+                ("@tests/integration/webhook.test.ts".into(), 900),
+            ],
+        });
+
+        let screen = render_to_string(&mut app, 80, 24);
+        let user_lines: Vec<&str> = screen.lines().filter(|l| l.starts_with("  ┃ ")).collect();
+        // Header + wrapped prompt (multiple lines) + wrapped chips (multiple lines)
+        assert!(
+            user_lines.len() >= 6,
+            "expected wrapped multi-line user block, got {} lines:\n{screen}",
+            user_lines.len()
+        );
+        // Ensure content wasn't clipped off the right edge.
+        let joined: String = user_lines
+            .iter()
+            .map(|l| l.trim_start_matches("  ┃ ").trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("HMAC-SHA256"), "got:\n{joined}");
+        assert!(joined.contains("end to end."), "got:\n{joined}");
+        assert!(
+            joined.contains("@tests/integration/webhook.test.ts"),
+            "got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn composer_long_paste_wraps_and_never_panics_at_exact_crash_size() {
+        let mut app = make_app();
+        let long_cmd = "x".repeat(400) + " --flag=end_marker";
+        app.composer.insert_paste(&long_cmd);
+
+        // Exact crash dimensions from live panic report: 154x19
+        let screen_crash = render_to_string(&mut app, 154, 19);
+        assert!(
+            screen_crash.contains("end_marker"),
+            "wrapped tail should remain visible:\n{screen_crash}"
+        );
+        // Narrow terminal
+        let screen_narrow = render_to_string(&mut app, 40, 12);
+        assert!(
+            screen_narrow.contains("end_marker"),
+            "narrow wrapped tail should remain visible:\n{screen_narrow}"
+        );
+
+        // Exact multiple of inner width (cursor wrap boundary)
+        let exact_w = 150usize;
+        let (vis, vrow, vcol) = wrap_composer_lines(&["a".repeat(exact_w)], 0, exact_w, exact_w);
+        assert_eq!(vis.len(), 2);
+        assert_eq!((vrow, vcol), (1, 0));
+
+        // Multi-line paste exceeding 6 visible wrapped rows
+        let mut app_multi = make_app();
+        let multi = (0..10)
+            .map(|i| format!("line-{i}: {}", "y".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app_multi.composer.insert_paste(&multi);
+        let screen_multi = render_to_string(&mut app_multi, 80, 20);
+        assert!(
+            screen_multi.contains("line-9:"),
+            "latest pasted line should be scrolled into view:\n{screen_multi}"
+        );
     }
 
     #[test]
@@ -1457,5 +1989,46 @@ mod tests {
         assert!(screen.contains("step 4/15"), "got:\n{screen}");
         assert!(screen.contains("w3(tests ✓ 5.8s)"), "got:\n{screen}");
         assert!(screen.contains("|$0.042"), "got:\n{screen}");
+    }
+
+    #[test]
+    fn tool_failure_line_preserves_ctrl_o_suffix_and_mouse_badge_renders() {
+        use crate::tui::app::ToolItemState;
+
+        let mut app = make_app();
+        app.mouse_capture = false;
+        app.transcript.push(TranscriptEntry::ToolBatch {
+            parallel: false,
+            tools: vec![ToolItemState {
+                call_id: "err1".into(),
+                name: "search".into(),
+                args_preview: "/home/madcoderme/Projects/athena/very/long/nested/directory/path"
+                    .into(),
+                duration_ms: Some(12),
+                truncated_chars: 0,
+                ok: Some(false),
+                summary:
+                    "tool execution failed: path escape blocked: /home/madcoderme/Projects/athena/outside"
+                        .into(),
+            }],
+        });
+
+        let screen = render_to_string(&mut app, 80, 24);
+        assert!(
+            screen.contains("[mouse: select]"),
+            "expected [mouse: select] badge when mouse_capture is off:\n{screen}"
+        );
+        let err_line = screen
+            .lines()
+            .find(|l| l.contains("search") && l.contains('✗'))
+            .unwrap_or_else(|| panic!("expected failed search line:\n{screen}"));
+        assert!(
+            err_line.trim_end().ends_with("(Ctrl+O)"),
+            "expected right-hand (Ctrl+O) suffix intact at 80 cols, got: {err_line:?}"
+        );
+        assert!(
+            err_line.contains('…'),
+            "expected middle error truncation ellipsis, got: {err_line:?}"
+        );
     }
 }

@@ -258,7 +258,8 @@ async fn workflow_auto_allows_offline_sandbox_run_and_gates_network_sandbox_run(
         ),
         text_turn("Ran offline experiment."),
     ]);
-    let engine_offline = build_engine(coder_offline, handler_offline.clone());
+    let mut engine_offline = build_engine(coder_offline, handler_offline.clone());
+    engine_offline.config.tools.lazy_loading = false;
     let res = engine_offline
         .run(
             backend.clone(),
@@ -289,7 +290,8 @@ async fn workflow_auto_allows_offline_sandbox_run_and_gates_network_sandbox_run(
         ),
         text_turn("Network run was blocked."),
     ]);
-    let engine_net = build_engine(coder_net, handler_net.clone());
+    let mut engine_net = build_engine(coder_net, handler_net.clone());
+    engine_net.config.tools.lazy_loading = false;
     let res_net = engine_net
         .run(
             backend,

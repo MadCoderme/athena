@@ -43,14 +43,16 @@ const DOMAIN_SPECS: &[DomainSpec] = &[
     DomainSpec {
         id: "expo-eas",
         strong_keywords: &[
-            "expo",
+            "expo eas",
             "eas build",
             "eas submit",
             "expo-router",
             "expo-doctor",
             "expo go",
+            "expo sdk",
         ],
         secondary_keywords: &[
+            "expo",
             "native build",
             "react native",
             "app config",
@@ -66,12 +68,17 @@ const DOMAIN_SPECS: &[DomainSpec] = &[
     DomainSpec {
         id: "stripe",
         strong_keywords: &[
-            "stripe",
+            "stripe sdk",
+            "stripe checkout",
             "stripe webhook",
+            "stripe api",
+            "stripe billing",
+            "stripe cli",
             "paymentintent",
             "checkout session",
         ],
         secondary_keywords: &[
+            "stripe",
             "webhook",
             "billing",
             "subscription",
@@ -99,8 +106,17 @@ const DOMAIN_SPECS: &[DomainSpec] = &[
     },
     DomainSpec {
         id: "terraform",
-        strong_keywords: &["terraform", "tfvars", "tfstate", "hcl"],
+        strong_keywords: &[
+            "terraform plan",
+            "terraform apply",
+            "terraform state",
+            "terraform module",
+            "terraform provider",
+            "tfvars",
+            "tfstate",
+        ],
         secondary_keywords: &[
+            "terraform",
             "iac",
             "infrastructure as code",
             "provider block",
@@ -505,7 +521,11 @@ impl SkillTriggerEngine {
     }
 
     fn detect_prompt_domain(prompt: &str, workspace_root: &Path) -> Option<&'static str> {
-        let norm_prompt = normalize_phrase(prompt);
+        static RE_ANALOGY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b[a-z0-9_]+-(?:style|like|inspired)\b").expect("analogy regex")
+        });
+        let stripped = RE_ANALOGY.replace_all(prompt, " ");
+        let norm_prompt = normalize_phrase(&stripped);
         if norm_prompt.is_empty() {
             return None;
         }

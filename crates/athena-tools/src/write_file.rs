@@ -77,7 +77,7 @@ impl ToolPlugin for WriteFileTool {
         tokio::fs::write(&abs_path, content).await?;
         ctx.record_file_hash(&abs_path, content.as_bytes());
         let diff = compute_unified_diff(&display_path, &old_content, content);
-        let summary = if existed {
+        let mut summary = if existed {
             format!(
                 "Wrote {display_path} (+{} / -{} lines).",
                 diff.added, diff.removed
@@ -85,6 +85,14 @@ impl ToolPlugin for WriteFileTool {
         } else {
             format!("Created {display_path} (+{} lines).", diff.added)
         };
+        if let Some(ref lsp) = ctx.lsp_manager
+            && let Some(diag) = lsp
+                .notify_and_format_inline_diagnostics(&abs_path, content)
+                .await
+        {
+            summary.push('\n');
+            summary.push_str(&diag);
+        }
         Ok(ToolOutput::ok_with_diff(summary, diff))
     }
 }

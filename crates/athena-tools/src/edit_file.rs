@@ -150,7 +150,7 @@ impl ToolPlugin for EditFileTool {
             ctx.record_file_hash(&abs_path, updated.as_bytes());
             let diff = compute_unified_diff(&display_path, &original, &updated);
             let snippet = format_post_edit_snippet(&original, &updated);
-            let summary = if snippet.is_empty() {
+            let mut summary = if snippet.is_empty() {
                 format!(
                     "Updated {display_path} ({} hunks, +{} / -{} lines).",
                     hunks.len(),
@@ -165,6 +165,14 @@ impl ToolPlugin for EditFileTool {
                     diff.removed
                 )
             };
+            if let Some(ref lsp) = ctx.lsp_manager
+                && let Some(diag) = lsp
+                    .notify_and_format_inline_diagnostics(&abs_path, &updated)
+                    .await
+            {
+                summary.push('\n');
+                summary.push_str(&diag);
+            }
             return Ok(ToolOutput::ok_with_diff(summary, diff));
         }
 
@@ -218,10 +226,16 @@ impl ToolPlugin for EditFileTool {
             tokio::fs::write(&abs_path, new_str).await?;
             ctx.record_file_hash(&abs_path, new_str.as_bytes());
             let diff = compute_unified_diff(&display_path, "", new_str);
-            return Ok(ToolOutput::ok_with_diff(
-                format!("Created {display_path} (+{} lines).", diff.added),
-                diff,
-            ));
+            let mut summary = format!("Created {display_path} (+{} lines).", diff.added);
+            if let Some(ref lsp) = ctx.lsp_manager
+                && let Some(diag) = lsp
+                    .notify_and_format_inline_diagnostics(&abs_path, new_str)
+                    .await
+            {
+                summary.push('\n');
+                summary.push_str(&diag);
+            }
+            return Ok(ToolOutput::ok_with_diff(summary, diff));
         }
 
         let original = tokio::fs::read_to_string(&abs_path).await?;
@@ -242,7 +256,7 @@ impl ToolPlugin for EditFileTool {
         ctx.record_file_hash(&abs_path, updated.as_bytes());
         let diff = compute_unified_diff(&display_path, &original, &updated);
         let snippet = format_post_edit_snippet(&original, &updated);
-        let summary = if snippet.is_empty() {
+        let mut summary = if snippet.is_empty() {
             format!(
                 "Updated {display_path} (+{} / -{} lines).",
                 diff.added, diff.removed
@@ -253,6 +267,14 @@ impl ToolPlugin for EditFileTool {
                 diff.added, diff.removed
             )
         };
+        if let Some(ref lsp) = ctx.lsp_manager
+            && let Some(diag) = lsp
+                .notify_and_format_inline_diagnostics(&abs_path, &updated)
+                .await
+        {
+            summary.push('\n');
+            summary.push_str(&diag);
+        }
         Ok(ToolOutput::ok_with_diff(summary, diff))
     }
 }

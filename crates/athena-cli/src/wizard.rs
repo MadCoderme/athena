@@ -693,12 +693,18 @@ fn prompt_model_id(
 
 pub fn collect_required_api_keys(config: &AthenaConfig) -> Vec<String> {
     let mut keys = BTreeSet::new();
+    let verify_active = config
+        .verifiers
+        .use_verify_llm_triage
+        .then_some(config.models.verify.as_ref())
+        .flatten();
     for m in [
         Some(&config.models.coder),
         config.models.scout.as_ref(),
-        config.models.verify.as_ref(),
+        verify_active,
         config.models.escalate.as_ref(),
         config.models.vision.as_ref(),
+        config.models.btw.as_ref(),
     ]
     .into_iter()
     .flatten()

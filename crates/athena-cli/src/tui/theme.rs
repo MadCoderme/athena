@@ -15,10 +15,9 @@ pub struct Theme {
     pub error: Color,
     pub pill_bg: Color,
     pub pill_fg: Color,
-    pub diff_add_bg: Color,
-    pub diff_rem_bg: Color,
     pub select_bg: Color,
     pub overlay_bg: Color,
+    pub user_bg: Color,
     pub kw: Color,
     pub str_lit: Color,
     pub num_lit: Color,
@@ -53,10 +52,9 @@ impl Theme {
             error: Color::Rgb(248, 113, 113),       // #F87171
             pill_bg: Color::Rgb(36, 42, 58),        // dark slate pill
             pill_fg: Color::Rgb(125, 211, 252),     // soft cyan
-            diff_add_bg: Color::Rgb(20, 44, 34),    // subtle dark green
-            diff_rem_bg: Color::Rgb(54, 24, 28),    // subtle dark red
             select_bg: Color::Rgb(38, 48, 72),      // highlighted row
             overlay_bg: Color::Rgb(20, 24, 34),     // popup surface
+            user_bg: Color::Rgb(27, 34, 51),        // #1B2233 subtle user anchor tint
             kw: Color::Rgb(192, 132, 252),          // soft violet
             str_lit: Color::Rgb(134, 239, 172),     // soft green
             num_lit: Color::Rgb(253, 224, 71),      // soft yellow
@@ -77,10 +75,9 @@ impl Theme {
             error: Color::Rgb(220, 38, 38),
             pill_bg: Color::Rgb(226, 232, 240),
             pill_fg: Color::Rgb(3, 105, 161),
-            diff_add_bg: Color::Rgb(220, 252, 231),
-            diff_rem_bg: Color::Rgb(254, 226, 226),
             select_bg: Color::Rgb(219, 234, 254),
             overlay_bg: Color::Rgb(248, 250, 252),
+            user_bg: Color::Rgb(239, 246, 255),
             kw: Color::Rgb(126, 34, 206),
             str_lit: Color::Rgb(21, 128, 61),
             num_lit: Color::Rgb(161, 98, 7),
@@ -101,10 +98,9 @@ impl Theme {
             error: Color::Red,
             pill_bg: Color::DarkGray,
             pill_fg: Color::Cyan,
-            diff_add_bg: Color::Reset,
-            diff_rem_bg: Color::Reset,
             select_bg: Color::DarkGray,
             overlay_bg: Color::Reset,
+            user_bg: Color::Reset,
             kw: Color::Magenta,
             str_lit: Color::Green,
             num_lit: Color::Yellow,
@@ -154,11 +150,25 @@ impl Theme {
         Style::default().fg(self.error)
     }
 
-    pub fn diff_add(&self) -> Style {
-        Style::default().fg(self.success).bg(self.diff_add_bg)
+    pub fn user_surface(&self) -> Style {
+        Style::default().fg(self.text).bg(self.user_bg)
     }
 
-    pub fn diff_rem(&self) -> Style {
-        Style::default().fg(self.error).bg(self.diff_rem_bg)
+    pub fn user_bar(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .bg(self.user_bg)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn user_label(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .bg(self.user_bg)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn user_muted(&self) -> Style {
+        Style::default().fg(self.muted).bg(self.user_bg)
     }
 }

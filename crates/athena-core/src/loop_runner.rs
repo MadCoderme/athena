@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Instant;
 
 use athena_ext::HookRunner;
@@ -11,7 +11,7 @@ use athena_types::{
     AgentEvent, BudgetKind, ContentPart, GraphNode, Message, MessageRole, ModelRole,
     PermissionDecision, PermissionRequest, RiskTier, SessionUsage, SkillRemoteSearchPolicy,
     SkillScriptPolicy, SkillsConfig, SubagentSpec, TokenUsage, ToolCallSummary, ToolDefinition,
-    UserQuestion,
+    ToolGroup, ToolsConfig, UserQuestion,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ use crate::events::EventSink;
 use crate::hitl::{InteractionHandler, SessionAllowlist, classify_tool_risk};
 use crate::session::SessionStore;
 use crate::swarm::{SwarmContext, SwarmOrchestrator};
+use crate::tool_groups::{LOAD_TOOLS_TOOL_NAME, ToolGroupState, load_tools_tool_def};
 use crate::turn_control::TurnControl;
 use crate::verifier::TurnVerificationTracker;
 
@@ -41,6 +42,54 @@ pub const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
 pub const SWARM_MAP_TOOL_NAME: &str = "swarm_map";
 pub const SWARM_RACE_TOOL_NAME: &str = "swarm_race";
 pub const REVIEW_DIFF_TOOL_NAME: &str = "review_diff";
+
+fn session_read_caches() -> &'static StdMutex<HashMap<String, athena_tools::SeenReadsMap>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, athena_tools::SeenReadsMap>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn get_session_read_cache(session_id: &str) -> athena_tools::SeenReadsMap {
+    let mut guard = session_read_caches().lock().expect("read cache lock");
+    Arc::clone(
+        guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(StdMutex::new(HashMap::new()))),
+    )
+}
+
+/// Clears cached cross-turn `read_file` signatures for a session (call on `/clear` or compaction).
+pub fn clear_session_read_cache(session_id: &str) {
+    if let Ok(guard) = session_read_caches().lock()
+        && let Some(map) = guard.get(session_id)
+        && let Ok(mut inner) = map.lock()
+    {
+        inner.clear();
+    }
+}
+
+fn apply_small_tpm_caps(
+    limit_opt: Option<u64>,
+    eff_read_chars: &mut usize,
+    eff_batch_chars: &mut usize,
+    eff_req_tokens: &mut Option<u64>,
+) {
+    if let Some(lim) = limit_opt
+        && lim > 0
+        && lim <= 12_000
+    {
+        *eff_read_chars = (*eff_read_chars).min(3_500);
+        *eff_batch_chars = (*eff_batch_chars).min(6_000);
+        *eff_req_tokens = Some(eff_req_tokens.map_or(lim, |c| c.min(lim)));
+    }
+}
+
+fn estimate_immutable_prefix_tokens(state: &ContextState, active_tools: &[ToolDefinition]) -> u64 {
+    let sys_chars = state.system_prompt.len()
+        + state.repo_map.as_deref().map_or(0, str::len)
+        + state.task_spec.len();
+    let tools_chars = crate::tool_groups::estimate_tool_schema_tokens(active_tools) * 4;
+    ((sys_chars + tools_chars) as u64).div_ceil(4)
+}
 pub const SCOUT_ALLOWED_TOOLS: &[&str] = &[
     "list_dir",
     "search",
@@ -125,6 +174,8 @@ pub struct NodeLoopParams<'a> {
     pub verification_tracker: Option<&'a mut TurnVerificationTracker>,
     pub hook_runner: Option<Arc<HookRunner>>,
     pub swarm_ctx: Option<Arc<SwarmContext>>,
+    pub tools_config: Option<&'a ToolsConfig>,
+    pub preactivated_groups: Vec<ToolGroup>,
 }
 
 fn delegate_scout_tool_def() -> ToolDefinition {
@@ -277,6 +328,7 @@ fn is_orchestrator_read_only(name: &str) -> bool {
             | ACTIVATE_SKILL_TOOL_NAME
             | SEARCH_SKILLS_TOOL_NAME
             | REVIEW_DIFF_TOOL_NAME
+            | LOAD_TOOLS_TOOL_NAME
     )
 }
 
@@ -291,34 +343,68 @@ struct CollectedToolCall {
 /// tool batching, duplicate-call blocking, optional `429` fallback model retry, and
 /// inline `delegate_scout` sub-agent execution.
 pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, CoreError> {
-    let mut tool_defs = if params.read_only_only {
+    let mut all_tool_defs = if params.read_only_only {
         params.tools.read_only_definitions()
     } else {
         params.tools.definitions()
     };
     if let Some(allow) = params.tool_allowlist {
-        tool_defs.retain(|d| allow.contains(&d.name.as_str()));
+        all_tool_defs.retain(|d| allow.contains(&d.name.as_str()));
     }
     if params.scout_delegate.is_some() && !params.read_only_only {
-        tool_defs.push(delegate_scout_tool_def());
+        all_tool_defs.push(delegate_scout_tool_def());
     }
     if params.skill_manager.is_some() && params.tool_allowlist.is_none() {
-        tool_defs.push(activate_skill_tool_def());
+        all_tool_defs.push(activate_skill_tool_def());
     }
     if params.skill_registry.is_some() && !params.read_only_only {
-        tool_defs.push(search_skills_tool_def());
-        tool_defs.push(install_skill_tool_def());
+        all_tool_defs.push(search_skills_tool_def());
+        all_tool_defs.push(install_skill_tool_def());
     }
     if params.swarm_ctx.as_ref().is_some_and(|s| s.config.enabled)
         && !params.read_only_only
         && params.tool_allowlist.is_none()
     {
-        tool_defs.push(spawn_subagent_tool_def());
-        tool_defs.push(swarm_map_tool_def());
-        tool_defs.push(swarm_race_tool_def());
-        tool_defs.push(review_diff_tool_def());
+        all_tool_defs.push(spawn_subagent_tool_def());
+        all_tool_defs.push(swarm_map_tool_def());
+        all_tool_defs.push(swarm_race_tool_def());
+        all_tool_defs.push(review_diff_tool_def());
     }
-    tool_defs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let default_tools_cfg = ToolsConfig::default();
+    let tools_cfg = params.tools_config.unwrap_or(&default_tools_cfg);
+    let force_eager = params.tool_allowlist.is_some() || params.read_only_only;
+    if tools_cfg.lazy_loading && !force_eager {
+        all_tool_defs.push(load_tools_tool_def());
+    }
+    let mut group_state = ToolGroupState::new(all_tool_defs, tools_cfg, force_eager);
+    if group_state.is_lazy() {
+        if let Some(store) = params.store
+            && let Ok(saved) = store.get_enabled_tool_groups(params.session_id)
+        {
+            let _ = group_state.activate_by_names(&saved);
+        }
+        if !params.preactivated_groups.is_empty() {
+            let (added, tool_count, schema_tokens_added) =
+                group_state.activate_groups(&params.preactivated_groups);
+            if !added.is_empty() {
+                if let Some(store) = params.store {
+                    let _ = store.set_enabled_tool_groups(
+                        params.session_id,
+                        &group_state.enabled_group_names(),
+                    );
+                }
+                params
+                    .sink
+                    .emit(AgentEvent::ToolGroupsLoaded {
+                        groups: added.iter().map(ToolGroup::as_str).collect(),
+                        tool_count,
+                        schema_tokens_added,
+                    })
+                    .await;
+            }
+        }
+    }
 
     let mut active_provider = Arc::clone(&params.provider);
     let mut active_model = params.model.to_string();
@@ -337,6 +423,27 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
     let mut max_steps = params.max_steps;
     let mut max_cost = params.max_task_cost_usd;
     let allow_budget_prompts = params.node != GraphNode::Scout;
+    let session_seen_reads = if params.role == ModelRole::Scout {
+        Arc::new(StdMutex::new(HashMap::new()))
+    } else {
+        get_session_read_cache(params.session_id)
+    };
+    let active_tool_ctx = params
+        .tool_ctx
+        .clone()
+        .with_seen_reads(Arc::clone(&session_seen_reads));
+    let mut eff_max_inline_read_chars = params.max_inline_read_file_chars;
+    let mut eff_max_batch_tool_chars = params.max_batch_tool_chars;
+    let mut eff_max_request_tokens = params.max_request_tokens;
+    apply_small_tpm_caps(
+        params.max_request_tokens,
+        &mut eff_max_inline_read_chars,
+        &mut eff_max_batch_tool_chars,
+        &mut eff_max_request_tokens,
+    );
+    let mut consecutive_413_compactions: u8 = 0;
+    let mut mutation_count: usize = 0;
+    let mut last_413_mutation_count: usize = 0;
 
     'steps: loop {
         if params.cancel.is_cancelled() {
@@ -456,6 +563,18 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
             ) {
                 params.state.history = outcome.compacted_history;
                 seen_read_calls.clear();
+                active_tool_ctx.clear_all_file_read_sigs();
+                if tools_cfg.prune_unused_on_compact && group_state.is_lazy() {
+                    let pruned = group_state.prune_unused();
+                    if !pruned.is_empty()
+                        && let Some(store) = params.store
+                    {
+                        let _ = store.set_enabled_tool_groups(
+                            params.session_id,
+                            &group_state.enabled_group_names(),
+                        );
+                    }
+                }
                 params
                     .sink
                     .emit(AgentEvent::ContextCompacted {
@@ -489,7 +608,7 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
             let req = ChatRequest {
                 model: active_model.clone(),
                 messages: messages.clone(),
-                tools: tool_defs.clone(),
+                tools: group_state.build_active_tool_defs(),
                 max_tokens: params.max_tokens,
                 temperature: params.temperature,
                 prompt_cache_align: params.prompt_cache_align,
@@ -511,13 +630,62 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                     limit_tokens,
                     requested_tokens,
                     ..
-                }) if !auto_compacted_413 => {
-                    auto_compacted_413 = true;
+                }) => {
+                    apply_small_tpm_caps(
+                        limit_tokens,
+                        &mut eff_max_inline_read_chars,
+                        &mut eff_max_batch_tool_chars,
+                        &mut eff_max_request_tokens,
+                    );
                     let m = if model.is_empty() {
                         &active_model
                     } else {
                         model
                     };
+                    let active_defs = group_state.build_active_tool_defs();
+                    let prefix_tok = estimate_immutable_prefix_tokens(params.state, &active_defs);
+                    let prefix_exceeds = limit_tokens
+                        .is_some_and(|lim| lim > 0 && prefix_tok > lim.saturating_mul(3) / 4);
+                    if auto_compacted_413
+                        || (consecutive_413_compactions >= 1
+                            && mutation_count == last_413_mutation_count)
+                        || prefix_exceeds
+                    {
+                        let lim_disp = limit_tokens
+                            .map(|l| l.to_string())
+                            .unwrap_or_else(|| "unknown".into());
+                        let needed = requested_tokens.unwrap_or(prefix_tok);
+                        let msg = format!(
+                            "Stopped compaction loop: {m} has a {lim_disp} token request limit, but the active task prefix + context requires ~{needed} tokens. Switch to a larger-limit model (/model), trim tools, or increase your provider tier."
+                        );
+                        params
+                            .sink
+                            .emit(AgentEvent::BudgetReached {
+                                kind: BudgetKind::StepLimit,
+                                current: format!("{needed} tok"),
+                                limit: format!("{lim_disp} tok"),
+                            })
+                            .await;
+                        return Ok(NodeOutcome::StepLimitReached {
+                            last_text: msg,
+                            tool_notes,
+                        });
+                    }
+                    auto_compacted_413 = true;
+                    consecutive_413_compactions = consecutive_413_compactions.saturating_add(1);
+                    last_413_mutation_count = mutation_count;
+                    if group_state.is_lazy() {
+                        let pruned = group_state.prune_unused();
+                        if !pruned.is_empty()
+                            && let Some(store) = params.store
+                        {
+                            let _ = store.set_enabled_tool_groups(
+                                params.session_id,
+                                &group_state.enabled_group_names(),
+                            );
+                        }
+                    }
+                    active_tool_ctx.clear_all_file_read_sigs();
                     messages = recover_from_413(
                         m,
                         limit_tokens,
@@ -588,13 +756,63 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         limit_tokens,
                         requested_tokens,
                         ..
-                    }) if !auto_compacted_413 && ttft_ms.is_none() => {
-                        auto_compacted_413 = true;
+                    }) if ttft_ms.is_none() => {
+                        apply_small_tpm_caps(
+                            limit_tokens,
+                            &mut eff_max_inline_read_chars,
+                            &mut eff_max_batch_tool_chars,
+                            &mut eff_max_request_tokens,
+                        );
                         let m = if model.is_empty() {
                             &active_model
                         } else {
                             model
                         };
+                        let active_defs = group_state.build_active_tool_defs();
+                        let prefix_tok =
+                            estimate_immutable_prefix_tokens(params.state, &active_defs);
+                        let prefix_exceeds = limit_tokens
+                            .is_some_and(|lim| lim > 0 && prefix_tok > lim.saturating_mul(3) / 4);
+                        if auto_compacted_413
+                            || (consecutive_413_compactions >= 1
+                                && mutation_count == last_413_mutation_count)
+                            || prefix_exceeds
+                        {
+                            let lim_disp = limit_tokens
+                                .map(|l| l.to_string())
+                                .unwrap_or_else(|| "unknown".into());
+                            let needed = requested_tokens.unwrap_or(prefix_tok);
+                            let msg = format!(
+                                "Stopped compaction loop: {m} has a {lim_disp} token request limit, but the active task prefix + context requires ~{needed} tokens. Switch to a larger-limit model (/model), trim tools, or increase your provider tier."
+                            );
+                            params
+                                .sink
+                                .emit(AgentEvent::BudgetReached {
+                                    kind: BudgetKind::StepLimit,
+                                    current: format!("{needed} tok"),
+                                    limit: format!("{lim_disp} tok"),
+                                })
+                                .await;
+                            return Ok(NodeOutcome::StepLimitReached {
+                                last_text: msg,
+                                tool_notes,
+                            });
+                        }
+                        auto_compacted_413 = true;
+                        consecutive_413_compactions = consecutive_413_compactions.saturating_add(1);
+                        last_413_mutation_count = mutation_count;
+                        if group_state.is_lazy() {
+                            let pruned = group_state.prune_unused();
+                            if !pruned.is_empty()
+                                && let Some(store) = params.store
+                            {
+                                let _ = store.set_enabled_tool_groups(
+                                    params.session_id,
+                                    &group_state.enabled_group_names(),
+                                );
+                            }
+                        }
+                        active_tool_ctx.clear_all_file_read_sigs();
                         messages = recover_from_413(
                             m,
                             limit_tokens,
@@ -891,7 +1109,165 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         );
                         continue;
                     }
-                    seen_read_calls.insert(sig);
+                    if params.block_duplicate_calls
+                        && call.name == "read_file"
+                        && let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("file_path"))
+                            .and_then(Value::as_str)
+                        && let Ok(abs) = active_tool_ctx.runtime.resolve_safe_path(rel)
+                        && active_tool_ctx.has_unchanged_file_read_sig(&abs, &sig)
+                    {
+                        let disp = athena_tools::display_rel_path(
+                            active_tool_ctx.runtime.root(),
+                            &abs,
+                            rel,
+                        );
+                        let msg = format!(
+                            "{disp} is already in context above and has not changed since last read."
+                        );
+                        batch_outputs.insert(
+                            offset,
+                            BatchEntry {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                raw_content: msg.clone(),
+                                content: msg,
+                                duration_ms: 0,
+                                truncated_chars: 0,
+                                is_error: false,
+                            },
+                        );
+                        continue;
+                    }
+                    seen_read_calls.insert(sig.clone());
+                    if call.name == "read_file"
+                        && let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("file_path"))
+                            .and_then(Value::as_str)
+                        && let Ok(abs) = active_tool_ctx.runtime.resolve_safe_path(rel)
+                    {
+                        active_tool_ctx.record_file_read_sig(&abs, sig);
+                    }
+
+                    if call.name == LOAD_TOOLS_TOOL_NAME {
+                        let t0 = Instant::now();
+                        let requested: Vec<String> = args
+                            .get("groups")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let is_list = requested.is_empty()
+                            || (requested.len() == 1
+                                && requested[0].trim().eq_ignore_ascii_case("list"));
+                        let msg = if is_list {
+                            group_state.describe_status()
+                        } else {
+                            let (added, tool_count, schema_tokens_added, unknown) =
+                                group_state.activate_by_names(&requested);
+                            if !added.is_empty() {
+                                if let Some(store) = params.store {
+                                    let _ = store.set_enabled_tool_groups(
+                                        params.session_id,
+                                        &group_state.enabled_group_names(),
+                                    );
+                                }
+                                params
+                                    .sink
+                                    .emit(AgentEvent::ToolGroupsLoaded {
+                                        groups: added.iter().map(ToolGroup::as_str).collect(),
+                                        tool_count,
+                                        schema_tokens_added,
+                                    })
+                                    .await;
+                            }
+                            let mut parts = Vec::new();
+                            if !added.is_empty() {
+                                let detail: Vec<String> = added
+                                    .iter()
+                                    .map(|g| {
+                                        let names = group_state.tool_names_in_group(g);
+                                        format!("{} ({})", g.as_str(), names.join(", "))
+                                    })
+                                    .collect();
+                                parts.push(format!(
+                                    "Loaded tool group(s): {}. You can call these tools on the next step.",
+                                    detail.join("; ")
+                                ));
+                            } else {
+                                parts.push(
+                                    "Requested group(s) are already loaded or empty.".to_string(),
+                                );
+                            }
+                            if !unknown.is_empty() {
+                                parts.push(format!(
+                                    "Unknown group(s): {}. Pass [] to list valid groups.",
+                                    unknown.join(", ")
+                                ));
+                            }
+                            parts.join("\n")
+                        };
+                        let dur = t0.elapsed().as_millis() as u64;
+                        batch_outputs.insert(
+                            offset,
+                            BatchEntry {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                raw_content: msg.clone(),
+                                content: msg,
+                                duration_ms: dur,
+                                truncated_chars: 0,
+                                is_error: false,
+                            },
+                        );
+                        continue;
+                    }
+
+                    // Safety guard: auto-load deferred group if model guesses an unloaded tool name.
+                    if let Some(missing_grp) = group_state.unloaded_group_for_tool(&call.name) {
+                        let (added, tool_count, schema_tokens_added) =
+                            group_state.activate_groups(std::slice::from_ref(&missing_grp));
+                        if !added.is_empty() {
+                            if let Some(store) = params.store {
+                                let _ = store.set_enabled_tool_groups(
+                                    params.session_id,
+                                    &group_state.enabled_group_names(),
+                                );
+                            }
+                            params
+                                .sink
+                                .emit(AgentEvent::ToolGroupsLoaded {
+                                    groups: added.iter().map(ToolGroup::as_str).collect(),
+                                    tool_count,
+                                    schema_tokens_added,
+                                })
+                                .await;
+                        }
+                        let msg = format!(
+                            "Auto-loaded tool group '{}'. Please retry the call now.",
+                            missing_grp.as_str()
+                        );
+                        batch_outputs.insert(
+                            offset,
+                            BatchEntry {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                raw_content: msg.clone(),
+                                content: msg,
+                                duration_ms: 0,
+                                truncated_chars: 0,
+                                is_error: false,
+                            },
+                        );
+                        continue;
+                    }
+                    group_state.mark_tool_used(&call.name);
 
                     if call.name == DELEGATE_SCOUT_TOOL_NAME {
                         let t0 = Instant::now();
@@ -1129,7 +1505,7 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         &call_name,
                         &raw_content,
                         params.max_inline_tool_chars,
-                        params.max_inline_read_file_chars,
+                        eff_max_inline_read_chars,
                     );
                     if let (Some(id), Some(meta)) = (blob_id, checkpoint_meta.as_deref_mut()) {
                         meta.blob_handles.insert(id);
@@ -1152,8 +1528,8 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                 if let Some(store_ref) = blob_store
                     && let Ok(new_ids) = store_ref.enforce_batch_budget(
                         &mut ordered_entries,
-                        params.max_batch_tool_chars,
-                        params.max_request_tokens,
+                        eff_max_batch_tool_chars,
+                        eff_max_request_tokens,
                     )
                     && let Some(meta) = checkpoint_meta.as_deref_mut()
                 {
@@ -1200,6 +1576,51 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
 
                 // Any mutating call clears read duplicate tracking since workspace state may change.
                 seen_read_calls.clear();
+
+                // Safety guard: auto-load deferred group if model guesses an unloaded mutating tool.
+                if let Some(missing_grp) = group_state.unloaded_group_for_tool(&call.name) {
+                    let (added, tool_count, schema_tokens_added) =
+                        group_state.activate_groups(std::slice::from_ref(&missing_grp));
+                    if !added.is_empty() {
+                        if let Some(store) = params.store {
+                            let _ = store.set_enabled_tool_groups(
+                                params.session_id,
+                                &group_state.enabled_group_names(),
+                            );
+                        }
+                        params
+                            .sink
+                            .emit(AgentEvent::ToolGroupsLoaded {
+                                groups: added.iter().map(ToolGroup::as_str).collect(),
+                                tool_count,
+                                schema_tokens_added,
+                            })
+                            .await;
+                    }
+                    let msg = format!(
+                        "Auto-loaded tool group '{}'. Please retry the call now.",
+                        missing_grp.as_str()
+                    );
+                    params
+                        .sink
+                        .emit(AgentEvent::ToolCompleted {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            duration_ms: 0,
+                            truncated_chars: 0,
+                            ok: true,
+                            summary: msg.clone(),
+                        })
+                        .await;
+                    tool_results.push(ContentPart::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: msg,
+                        is_error: false,
+                    });
+                    continue;
+                }
+                group_state.mark_tool_used(&call.name);
 
                 // Lazy glob / nearest-dir rule injection when editing/writing files (appended to ToolResult.content).
                 let mut mut_scoped_suffix = String::new();
@@ -1279,47 +1700,72 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                         Vec::new(),
                     )
                 } else {
-                    let risk_req =
-                        classify_tool_risk(&call.name, args, params.tool_ctx.runtime.root());
-                    let needs_prompt = match risk_req.tier {
-                        RiskTier::Tier0 => false,
-                        RiskTier::Tier1 => !params.auto_allow_tier1,
-                        RiskTier::Tier2 => true,
-                    };
-                    let already_allowlisted = params.allowlist.is_some_and(|al| {
-                        risk_req
-                            .session_pattern
-                            .as_deref()
-                            .is_some_and(|pat| al.is_allowed(&risk_req.tool_name, pat))
-                            || al.is_allowed(&risk_req.tool_name, &risk_req.action_summary)
-                    });
-                    let denial = if needs_prompt
-                        && !already_allowlisted
-                        && let Some(handler) = &params.interaction
-                    {
-                        // Flush ToolBatchStarted & clear spinner strictly before printing prompt.
-                        params.sink.flush().await;
-                        let w0 = Instant::now();
-                        let confirm_res = handler.confirm_action(risk_req.clone()).await;
-                        if let Some(acc) = hitl_wait_ms.as_deref_mut() {
-                            *acc = acc.saturating_add(w0.elapsed().as_millis() as u64);
-                        }
-                        match confirm_res {
-                            Ok(PermissionDecision::AllowOnce) => None,
-                            Ok(PermissionDecision::AllowSessionPattern(pat)) => {
-                                if let Some(al) = params.allowlist {
-                                    al.add(pat);
+                    let (risk_req, policy_block) =
+                        if call.name.starts_with("browser_") || call.name.starts_with("web_") {
+                            match crate::hitl::classify_browser_tool_risk(
+                                &call.name,
+                                args,
+                                &params.tool_ctx.browser_config,
+                                params.tool_ctx.browser_session.current_url_is_localhost(),
+                            ) {
+                                Ok(r) => (Some(r), None),
+                                Err(block_msg) => (None, Some(block_msg)),
+                            }
+                        } else {
+                            (
+                                Some(classify_tool_risk(
+                                    &call.name,
+                                    args,
+                                    params.tool_ctx.runtime.root(),
+                                )),
+                                None,
+                            )
+                        };
+                    let denial = if let Some(block_msg) = policy_block {
+                        Some(block_msg)
+                    } else if let Some(risk_req) = risk_req {
+                        let needs_prompt = match risk_req.tier {
+                            RiskTier::Tier0 => false,
+                            RiskTier::Tier1 => !params.auto_allow_tier1,
+                            RiskTier::Tier2 => true,
+                        };
+                        let already_allowlisted = params.allowlist.is_some_and(|al| {
+                            risk_req
+                                .session_pattern
+                                .as_deref()
+                                .is_some_and(|pat| al.is_allowed(&risk_req.tool_name, pat))
+                                || al.is_allowed(&risk_req.tool_name, &risk_req.action_summary)
+                        });
+                        if needs_prompt
+                            && !already_allowlisted
+                            && let Some(handler) = &params.interaction
+                        {
+                            // Flush ToolBatchStarted & clear spinner strictly before printing prompt.
+                            params.sink.flush().await;
+                            let w0 = Instant::now();
+                            let confirm_res = handler.confirm_action(risk_req.clone()).await;
+                            if let Some(acc) = hitl_wait_ms.as_deref_mut() {
+                                *acc = acc.saturating_add(w0.elapsed().as_millis() as u64);
+                            }
+                            match confirm_res {
+                                Ok(PermissionDecision::AllowOnce) => None,
+                                Ok(PermissionDecision::AllowSessionPattern(pat)) => {
+                                    if let Some(al) = params.allowlist {
+                                        al.add(pat);
+                                    }
+                                    None
                                 }
-                                None
+                                Ok(PermissionDecision::Deny) => {
+                                    Some(format!("Action `{}` was denied by user.", call.name))
+                                }
+                                Ok(PermissionDecision::DenyWithReason(reason)) => Some(format!(
+                                    "Action `{}` was denied by user: {reason}",
+                                    call.name
+                                )),
+                                Err(e) => Some(format!("Permission prompt failed: {e}")),
                             }
-                            Ok(PermissionDecision::Deny) => {
-                                Some(format!("Action `{}` was denied by user.", call.name))
-                            }
-                            Ok(PermissionDecision::DenyWithReason(reason)) => Some(format!(
-                                "Action `{}` was denied by user: {reason}",
-                                call.name
-                            )),
-                            Err(e) => Some(format!("Permission prompt failed: {e}")),
+                        } else {
+                            None
                         }
                     } else {
                         None
@@ -1444,6 +1890,18 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                 }
 
                 // Track mutations & passing verification commands for duplicate VerifierHook skipping.
+                if !is_error && matches!(call.name.as_str(), "write_file" | "edit_file") {
+                    mutation_count = mutation_count.saturating_add(1);
+                    consecutive_413_compactions = 0;
+                    if let Some(rel) = args
+                        .get("path")
+                        .or_else(|| args.get("file_path"))
+                        .and_then(Value::as_str)
+                        && let Ok(abs) = active_tool_ctx.runtime.resolve_safe_path(rel)
+                    {
+                        active_tool_ctx.invalidate_file_read_sigs(&abs);
+                    }
+                }
                 if let Some(tracker) = verification_tracker.as_deref_mut() {
                     if matches!(call.name.as_str(), "write_file" | "edit_file") || has_diffs {
                         tracker.record_mutation(step);
@@ -1467,7 +1925,7 @@ pub async fn run_node_loop(params: NodeLoopParams<'_>) -> Result<NodeOutcome, Co
                     &call.name,
                     &raw_content,
                     params.max_inline_tool_chars,
-                    params.max_inline_read_file_chars,
+                    eff_max_inline_read_chars,
                 );
                 if let (Some(id), Some(meta)) = (blob_id, checkpoint_meta.as_deref_mut()) {
                     meta.blob_handles.insert(id);
@@ -1718,6 +2176,8 @@ async fn run_delegate_scout(
         verification_tracker: None,
         hook_runner: None,
         swarm_ctx: None,
+        tools_config: None,
+        preactivated_groups: Vec::new(),
     }))
     .await;
 
@@ -1998,7 +2458,12 @@ async fn run_activate_skill(
     let guard = mgr.lock().await;
     match guard.activate_skill(id, include_ref) {
         Ok(content) => (content, false),
-        Err(e) => (e.to_string(), true),
+        Err(e) => (
+            format!(
+                "{e} (Not installed locally — install first via install_skill or continue without it.)"
+            ),
+            true,
+        ),
     }
 }
 
@@ -2087,6 +2552,9 @@ async fn run_search_skills(
                     c.id, c.repo, c.skill_path, c.description
                 ));
             }
+            lines.push(
+                "Note: These remote skills are NOT installed yet. Call install_skill(repo=..., skill_path=...) before activate_skill, OR proceed directly if built-in knowledge is sufficient.".to_string(),
+            );
             (lines.join("\n"), false)
         }
         Err(e) => (format!("Skill search failed: {e}"), true),

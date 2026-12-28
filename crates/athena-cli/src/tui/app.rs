@@ -186,9 +186,12 @@ pub enum TranscriptEntry {
         level: NoticeLevel,
     },
     TurnHud {
+        #[allow(dead_code)]
         route: String,
+        verifiers: Vec<(String, bool)>,
         turn_secs: f64,
         turn_tokens: u64,
+        #[allow(dead_code)]
         session_tokens: u64,
         cache_pct: f64,
         cost_usd: f64,
@@ -251,6 +254,7 @@ pub struct TuiApp {
     pub plan_mode: bool,
     pub show_thinking: bool,
     pub expanded_details: bool,
+    pub mouse_capture: bool,
 
     pub transcript: Vec<TranscriptEntry>,
     pub scroll_from_bottom: usize,
@@ -271,6 +275,8 @@ pub struct TuiApp {
     pub turn_usage: SessionUsage,
     pub prior_session_tokens: u64,
     pub trail: Vec<String>,
+    pub turn_verifiers: Vec<(String, bool)>,
+    pub assistant_header_emitted: bool,
     pub last_assistant_reply: String,
 
     pub composer: Composer,
@@ -312,6 +318,7 @@ impl TuiApp {
             plan_mode,
             show_thinking,
             expanded_details: false,
+            mouse_capture: true,
             transcript: Vec::new(),
             scroll_from_bottom: 0,
             auto_follow: true,
@@ -329,6 +336,8 @@ impl TuiApp {
             turn_usage: SessionUsage::default(),
             prior_session_tokens: 0,
             trail: Vec::new(),
+            turn_verifiers: Vec::new(),
+            assistant_header_emitted: false,
             last_assistant_reply: String::new(),
             composer,
             popup: None,
@@ -352,6 +361,8 @@ impl TuiApp {
         self.spinner_started = Instant::now();
         self.queued_steer = None;
         self.trail.clear();
+        self.turn_verifiers.clear();
+        self.assistant_header_emitted = false;
         self.turn_usage = SessionUsage::default();
         self.prior_session_tokens =
             self.session_usage.total.total_input() + self.session_usage.total.output;
@@ -443,10 +454,16 @@ impl TuiApp {
             AgentEvent::GraphNodeEntered { role, model, .. } => {
                 let label = format!("{}({})", role.as_str(), short_name(&model));
                 self.trail.push(label.clone());
-                self.spinner_label = label.clone();
+                self.spinner_label = label;
                 self.spinner_phase = "waiting...";
                 self.spinner_started = Instant::now();
-                self.transcript.push(TranscriptEntry::NodeBanner { label });
+                // Emit `◆ athena` strictly once at the start of an assistant turn.
+                if !self.assistant_header_emitted {
+                    self.assistant_header_emitted = true;
+                    self.transcript.push(TranscriptEntry::NodeBanner {
+                        label: "athena".to_string(),
+                    });
+                }
             }
             AgentEvent::TokenDelta {
                 text, is_thinking, ..
@@ -530,6 +547,7 @@ impl TuiApp {
                 let mark = if passed { "✓" } else { "✗" };
                 let short = command.split_whitespace().next().unwrap_or(&command);
                 self.trail.push(format!("verify({short} {mark})"));
+                self.turn_verifiers.push((short.to_string(), passed));
                 let already_verified =
                     passed && minified_output == athena_core::ALREADY_VERIFIED_MARKER;
                 self.transcript.push(TranscriptEntry::Verifier {
@@ -601,11 +619,11 @@ impl TuiApp {
             AgentEvent::ContextCompacted {
                 before_tokens,
                 after_tokens,
-                checkpoint_path,
+                ..
             } => {
                 self.push_notice(
                     format!(
-                        "◆ compacted context {} → {} tok (anchor: {checkpoint_path})",
+                        "─ compacted {} → {} ─",
                         crate::renderer::format_tokens(before_tokens),
                         crate::renderer::format_tokens(after_tokens)
                     ),
@@ -614,7 +632,7 @@ impl TuiApp {
             }
             AgentEvent::UserSteered { message } => {
                 self.queued_steer = None;
-                self.push_notice(format!("↳ steering applied: {message}"), NoticeLevel::Steer);
+                self.push_notice(format!("↳ steer: {message}"), NoticeLevel::Steer);
             }
             AgentEvent::BtwAnswered {
                 question, answer, ..
@@ -719,6 +737,19 @@ impl TuiApp {
                     lvl,
                 );
             }
+            AgentEvent::ToolGroupsLoaded {
+                groups,
+                tool_count,
+                schema_tokens_added,
+            } => {
+                self.push_notice(
+                    format!(
+                        "  · loaded tools: {} (+{tool_count} tools · ~{schema_tokens_added} tok)",
+                        groups.join(", ")
+                    ),
+                    NoticeLevel::Info,
+                );
+            }
             AgentEvent::RunCompleted {
                 status,
                 summary,
@@ -750,6 +781,7 @@ impl TuiApp {
                 let baseline_label = short_name(&self.baseline_model);
                 self.transcript.push(TranscriptEntry::TurnHud {
                     route,
+                    verifiers: std::mem::take(&mut self.turn_verifiers),
                     turn_secs,
                     turn_tokens,
                     session_tokens,

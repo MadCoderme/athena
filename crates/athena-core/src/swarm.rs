@@ -1251,6 +1251,8 @@ fn run_single_worker<'a>(
             verification_tracker: None,
             hook_runner: None,
             swarm_ctx: None,
+            tools_config: None,
+            preactivated_groups: Vec::new(),
         })
         .await;
 

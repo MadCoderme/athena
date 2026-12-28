@@ -1,9 +1,11 @@
 pub mod ask_user;
 pub mod ast;
 pub mod bash;
+pub mod browser;
 pub mod edit_file;
 pub mod git;
 pub mod list_dir;
+pub mod lsp;
 pub mod path_jail;
 pub mod read_blob;
 pub mod read_file;
@@ -12,13 +14,15 @@ pub mod search;
 pub mod sensitive;
 pub mod write_file;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use athena_types::{CommandOutput, ProposedDiff, SandboxConfig, ToolDefinition};
+use athena_types::{
+    Attachment, BrowserConfig, CommandOutput, ProposedDiff, SandboxConfig, ToolDefinition,
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -28,9 +32,14 @@ pub use ast::{
     AstOutlineTool, AstRepoMapTool, ReadSymbolTool, SymbolEntry, build_repo_map, extract_outline,
 };
 pub use bash::BashTool;
+pub use browser::{
+    BrowserActTool, BrowserCloseTool, BrowserEvalTool, BrowserLogsTool, BrowserOpenTool,
+    BrowserScreenshotTool, BrowserSnapshotTool, WebFetchTool, WebSearchTool,
+};
 pub use edit_file::EditFileTool;
 pub use git::{GitDiffTool, GitStatusTool};
 pub use list_dir::{ListDirTool, build_workspace_snapshot};
+pub use lsp::{LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspReferencesTool};
 pub use path_jail::{display_rel_path, resolve_safe_path};
 pub use read_blob::{ReadBlobTool, validate_blob_id};
 pub use read_file::ReadFileTool;
@@ -60,6 +69,7 @@ pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub diffs: Vec<ProposedDiff>,
+    pub attachments: Vec<Attachment>,
 }
 
 impl ToolOutput {
@@ -68,6 +78,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             diffs: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -76,6 +87,16 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             diffs: vec![diff],
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn ok_with_attachment(content: impl Into<String>, attachment: Attachment) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            diffs: Vec::new(),
+            attachments: vec![attachment],
         }
     }
 
@@ -84,6 +105,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             diffs: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 }
@@ -102,13 +124,18 @@ pub trait ToolRuntime: Send + Sync {
 }
 
 pub type FileHashMap = Arc<Mutex<HashMap<PathBuf, [u8; 32]>>>;
+pub type SeenReadsMap = Arc<Mutex<HashMap<PathBuf, HashSet<String>>>>;
 
 #[derive(Clone)]
 pub struct ToolContext {
     pub runtime: Arc<dyn ToolRuntime>,
     pub blob_dir: Option<PathBuf>,
     pub files_seen: FileHashMap,
+    pub seen_reads: SeenReadsMap,
     pub sandbox_config: SandboxConfig,
+    pub browser_config: BrowserConfig,
+    pub browser_session: athena_browser::BrowserSessionHandle,
+    pub lsp_manager: Option<athena_lsp::LspManagerHandle>,
 }
 
 impl ToolContext {
@@ -117,12 +144,36 @@ impl ToolContext {
             runtime,
             blob_dir: None,
             files_seen: Arc::new(Mutex::new(HashMap::new())),
+            seen_reads: Arc::new(Mutex::new(HashMap::new())),
             sandbox_config: SandboxConfig::default(),
+            browser_config: BrowserConfig::default(),
+            browser_session: athena_browser::BrowserSessionHandle::new(),
+            lsp_manager: None,
         }
+    }
+
+    pub fn with_seen_reads(mut self, seen_reads: SeenReadsMap) -> Self {
+        self.seen_reads = seen_reads;
+        self
+    }
+
+    pub fn with_lsp_manager(mut self, lsp: athena_lsp::LspManagerHandle) -> Self {
+        self.lsp_manager = Some(lsp);
+        self
     }
 
     pub fn with_sandbox_config(mut self, cfg: SandboxConfig) -> Self {
         self.sandbox_config = cfg;
+        self
+    }
+
+    pub fn with_browser_config(mut self, cfg: BrowserConfig) -> Self {
+        self.browser_config = cfg;
+        self
+    }
+
+    pub fn with_browser_session(mut self, session: athena_browser::BrowserSessionHandle) -> Self {
+        self.browser_session = session;
         self
     }
 
@@ -159,6 +210,54 @@ impl ToolContext {
             .ok()
             .and_then(|guard| guard.get(&key).copied())
             .is_some_and(|seen| seen == digest)
+    }
+
+    /// Records a canonical `read_file` call signature for cross-turn duplicate blocking.
+    pub fn record_file_read_sig(&self, abs_path: &Path, sig: String) {
+        let key = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        if let Ok(mut guard) = self.seen_reads.lock() {
+            guard.entry(key).or_default().insert(sig);
+        }
+    }
+
+    /// Returns `true` iff `sig` was already read for `abs_path` in this session AND
+    /// the on-disk file content still matches its recorded SHA-256 hash.
+    pub fn has_unchanged_file_read_sig(&self, abs_path: &Path, sig: &str) -> bool {
+        let key = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        let seen = self
+            .seen_reads
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).map(|set| set.contains(sig)))
+            .unwrap_or(false);
+        if !seen {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&key) else {
+            return false;
+        };
+        self.is_file_seen_unchanged(&key, &bytes)
+    }
+
+    /// Invalidates cached read signatures for one file after `edit_file` / `write_file`.
+    pub fn invalidate_file_read_sigs(&self, abs_path: &Path) {
+        let key = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        if let Ok(mut guard) = self.seen_reads.lock() {
+            guard.remove(&key);
+        }
+    }
+
+    /// Clears all cached cross-turn read signatures (e.g. after checkpoint compaction).
+    pub fn clear_all_file_read_sigs(&self) {
+        if let Ok(mut guard) = self.seen_reads.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -431,6 +530,19 @@ impl ToolRegistry {
         reg.register(Arc::new(SandboxDiffTool));
         reg.register(Arc::new(SandboxPromoteTool));
         reg.register(Arc::new(SandboxDiscardTool));
+        reg.register(Arc::new(WebSearchTool));
+        reg.register(Arc::new(WebFetchTool));
+        reg.register(Arc::new(BrowserOpenTool));
+        reg.register(Arc::new(BrowserSnapshotTool));
+        reg.register(Arc::new(BrowserActTool));
+        reg.register(Arc::new(BrowserScreenshotTool));
+        reg.register(Arc::new(BrowserLogsTool));
+        reg.register(Arc::new(BrowserEvalTool));
+        reg.register(Arc::new(BrowserCloseTool));
+        reg.register(Arc::new(LspDiagnosticsTool));
+        reg.register(Arc::new(LspDefinitionTool));
+        reg.register(Arc::new(LspReferencesTool));
+        reg.register(Arc::new(LspHoverTool));
         reg
     }
 

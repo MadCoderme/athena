@@ -123,36 +123,23 @@ fn detect_git_branch(root: &Path) -> Option<String> {
     (!branch.is_empty()).then_some(branch)
 }
 
-/// Copies text to the system clipboard via OSC-52 (works across local & SSH terminals).
-fn copy_osc52(text: &str) {
-    let b64 = base64_encode(text.as_bytes());
+fn toggle_mouse_capture(app: &mut TuiApp) {
+    app.mouse_capture = !app.mouse_capture;
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
-    let _ = stdout.flush();
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    if app.mouse_capture {
+        let _ = execute!(stdout, EnableMouseCapture);
+        app.status_toast = Some((
+            "Mouse capture ON (wheel scroll · Shift+Drag to select · Alt+M toggle)".into(),
+            NoticeLevel::Info,
+        ));
+    } else {
+        let _ = execute!(stdout, DisableMouseCapture);
+        app.status_toast = Some((
+            "Mouse capture OFF (drag to select text freely · Alt+M to restore scroll)".into(),
+            NoticeLevel::Info,
+        ));
     }
-    out
+    let _ = stdout.flush();
 }
 
 enum TurnDoneMsg {
@@ -218,6 +205,8 @@ pub async fn run_tui_chat(
 
     let mut last_snapshot: Option<String> = None;
     let mut conversation_history: Vec<Message> = Vec::new();
+    let lsp_manager =
+        athena_lsp::LspManagerHandle::new(backend.root().to_path_buf(), config.lsp.clone());
     let mut files_seen: FileHashMap = Arc::new(Mutex::new(HashMap::new()));
     let last_verifier_errors: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -497,6 +486,13 @@ pub async fn run_tui_chat(
                             continue;
                         }
 
+                        if key.code == KeyCode::Char('m')
+                            && key.modifiers.contains(KeyModifiers::ALT)
+                        {
+                            toggle_mouse_capture(&mut app);
+                            continue;
+                        }
+
                         if key.code == KeyCode::Char('o')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -620,6 +616,7 @@ pub async fn run_tui_chat(
                                     &mut files_seen,
                                     &active_turn,
                                     &event_tx,
+                                    &lsp_manager,
                                 )
                                 .await
                                 {
@@ -760,10 +757,11 @@ pub async fn run_tui_chat(
                                 };
 
                                 let base_model = config.workspace.baseline_model.clone();
+                                let turn_lsp = Some(lsp_manager.clone());
                                 tokio::spawn(async move {
                                     let task_store = SessionStore::open_in_workspace(&ws_root).ok();
                                     let res = engine
-                                        .run_with_control(
+                                        .run_with_control_and_lsp(
                                             be_clone,
                                             input,
                                             Some(sid),
@@ -771,6 +769,7 @@ pub async fn run_tui_chat(
                                             sink,
                                             task_store.as_ref(),
                                             turn_control,
+                                            turn_lsp,
                                         )
                                         .await;
                                     match res {
@@ -891,6 +890,7 @@ pub async fn run_tui_chat(
     if let Some(at) = active_turn {
         at.cancel.cancel();
     }
+    lsp_manager.shutdown_all().await;
     Ok(())
 }
 
@@ -1119,6 +1119,7 @@ async fn handle_submitted_command(
     files_seen: &mut FileHashMap,
     active_turn: &Option<ActiveTurn>,
     event_tx: &mpsc::UnboundedSender<AgentEvent>,
+    lsp_manager: &athena_lsp::LspManagerHandle,
 ) -> Option<CommandOutcome> {
     if let Some(msg) = text
         .strip_prefix("/steer! ")
@@ -1288,6 +1289,53 @@ async fn handle_submitted_command(
             }
             Some(CommandOutcome::Handled)
         }
+        "/lsp" => {
+            match parts.next().unwrap_or("status") {
+                "status" => {
+                    let statuses = lsp_manager.status_all().await;
+                    if statuses.is_empty() {
+                        app.push_notice(
+                            format!(
+                                "LSP: enabled={} inline={} timeout={}ms idle={}s — 0 servers spawned (lazy).",
+                                config.lsp.enabled,
+                                config.lsp.inline_diagnostics,
+                                config.lsp.diagnostic_timeout_ms,
+                                config.lsp.idle_shutdown_secs
+                            ),
+                            NoticeLevel::Info,
+                        );
+                    } else {
+                        let mut lines = vec![format!("LSP servers ({}):", statuses.len())];
+                        for s in statuses {
+                            let pid = s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                            lines.push(format!(
+                                "  {}  [{}]  pid={pid}  files={}  idle={}s  ({})",
+                                s.language, s.status, s.open_files, s.idle_secs, s.command
+                            ));
+                        }
+                        app.push_notice(lines.join("\n"), NoticeLevel::Info);
+                    }
+                }
+                "restart" => {
+                    lsp_manager.restart_all().await;
+                    app.push_notice(
+                        "Restarted LSP manager (cleared unavailable cache; will respawn lazily).",
+                        NoticeLevel::Info,
+                    );
+                }
+                "stop" => {
+                    lsp_manager.shutdown_all().await;
+                    app.push_notice("Stopped all active LSP servers.", NoticeLevel::Info);
+                }
+                other => {
+                    app.push_notice(
+                        format!("Unknown /lsp subcommand `{other}`. Use status | restart | stop."),
+                        NoticeLevel::Warn,
+                    );
+                }
+            }
+            Some(CommandOutcome::Handled)
+        }
         "/sandbox" => {
             let mgr = athena_sandbox::SandboxManager::new(backend.root());
             match parts.next().unwrap_or("list") {
@@ -1389,22 +1437,132 @@ async fn handle_submitted_command(
             Some(CommandOutcome::Handled)
         }
         "/copy" => {
-            if app.last_assistant_reply.trim().is_empty() {
-                app.status_toast = Some(("Nothing to copy yet.".into(), NoticeLevel::Warn));
-            } else {
-                copy_osc52(&app.last_assistant_reply);
-                app.status_toast = Some((
-                    "Copied last reply to clipboard (OSC-52).".into(),
-                    NoticeLevel::Info,
-                ));
+            let mode = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            match mode.as_str() {
+                "" => {
+                    if app.last_assistant_reply.trim().is_empty() {
+                        app.status_toast = Some(("Nothing to copy yet.".into(), NoticeLevel::Warn));
+                    } else {
+                        let method = crate::clipboard::copy_to_clipboard(&app.last_assistant_reply);
+                        app.status_toast = Some((
+                            format!(
+                                "Copied last reply ({} chars) via {method}.",
+                                app.last_assistant_reply.chars().count()
+                            ),
+                            NoticeLevel::Info,
+                        ));
+                    }
+                }
+                "all" => {
+                    let (md, count) = crate::clipboard::export_transcript_markdown(&app.transcript);
+                    if count == 0 {
+                        app.status_toast = Some(("Nothing to copy yet.".into(), NoticeLevel::Warn));
+                    } else {
+                        let method = crate::clipboard::copy_to_clipboard(&md);
+                        app.status_toast = Some((
+                            format!(
+                                "Copied full conversation ({count} msgs, {} chars) via {method}.",
+                                md.chars().count()
+                            ),
+                            NoticeLevel::Info,
+                        ));
+                    }
+                }
+                "code" => {
+                    match crate::clipboard::extract_last_code_block(&app.last_assistant_reply) {
+                        Some(code) => {
+                            let method = crate::clipboard::copy_to_clipboard(&code);
+                            app.status_toast = Some((
+                                format!(
+                                    "Copied last code block ({} chars) via {method}.",
+                                    code.chars().count()
+                                ),
+                                NoticeLevel::Info,
+                            ));
+                        }
+                        None => {
+                            app.status_toast = Some((
+                                "No fenced code block found in last reply.".into(),
+                                NoticeLevel::Warn,
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    app.status_toast = Some((
+                        format!(
+                            "Unknown /copy mode `{other}`. Use /copy, /copy all, or /copy code."
+                        ),
+                        NoticeLevel::Warn,
+                    ));
+                }
             }
+            Some(CommandOutcome::Handled)
+        }
+        "/export" => {
+            let (md, count) = crate::clipboard::export_transcript_markdown(&app.transcript);
+            if count == 0 {
+                app.push_notice("Nothing to export yet.", NoticeLevel::Warn);
+            } else {
+                let target = match parts.next() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let p = std::path::PathBuf::from(raw.trim());
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            backend.root().join(p)
+                        }
+                    }
+                    _ => backend
+                        .root()
+                        .join(".athena")
+                        .join("sessions")
+                        .join(&app.session_id)
+                        .join("transcript.md"),
+                };
+                if let Some(parent) = target.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    app.push_notice(format!("Export failed: {e}"), NoticeLevel::Error);
+                    return Some(CommandOutcome::Handled);
+                }
+                match std::fs::write(&target, &md) {
+                    Ok(()) => app.push_notice(
+                        format!(
+                            "Exported conversation ({count} msgs, {} chars) to {}.",
+                            md.chars().count(),
+                            target.display()
+                        ),
+                        NoticeLevel::Info,
+                    ),
+                    Err(e) => app.push_notice(format!("Export failed: {e}"), NoticeLevel::Error),
+                }
+            }
+            Some(CommandOutcome::Handled)
+        }
+        "/mouse" => {
+            toggle_mouse_capture(app);
             Some(CommandOutcome::Handled)
         }
         "/cost" => {
             let tok = app.session_usage.total.total_input() + app.session_usage.total.output;
+            let mut schema_note = String::new();
+            if config.tools.lazy_loading {
+                let mut defs = ToolRegistry::with_defaults().definitions();
+                defs.push(athena_core::load_tools_tool_def());
+                let mut gs = athena_core::ToolGroupState::new(defs, &config.tools, false);
+                if let Ok(saved) = store.get_enabled_tool_groups(&app.session_id) {
+                    let _ = gs.activate_by_names(&saved);
+                }
+                let (active_tok, full_tok) = gs.schema_token_stats();
+                let saved_tok = full_tok.saturating_sub(active_tok);
+                schema_note = format!(
+                    " | tool schemas: ~{active_tok} / ~{full_tok} tok (~{saved_tok} saved/step)"
+                );
+            }
             app.push_notice(
                 format!(
-                    "Session tokens: {} ({:.0}% cached) | cost: ${:.4} | saved: ~{:.0}% vs {}",
+                    "Session tokens: {} ({:.0}% cached) | cost: ${:.4} | saved: ~{:.0}% vs {}{schema_note}",
                     crate::renderer::format_tokens(tok),
                     app.session_usage.cache_hit_pct(),
                     app.session_usage.total.cost_usd,
@@ -1527,6 +1685,7 @@ async fn handle_submitted_command(
                     NoticeLevel::Warn,
                 );
             } else {
+                athena_core::clear_session_read_cache(&app.session_id);
                 app.session_id = new_chat_session_id();
                 app.transcript.clear();
                 app.session_usage = Default::default();
@@ -1731,12 +1890,17 @@ fn load_session_into_tui(
                 chips: Vec::new(),
             });
         }
+        if !turn.tools.is_empty() || !turn.assistant_text.trim().is_empty() {
+            app.transcript.push(TranscriptEntry::NodeBanner {
+                label: "athena".to_string(),
+            });
+        }
         if !turn.tools.is_empty() {
             let all_ok = turn.tools.iter().all(|t| t.ok);
             let names: Vec<String> = turn.tools.iter().take(5).map(|t| t.name.clone()).collect();
             app.push_notice(
                 format!(
-                    "[⚙ {} tools: {} {}]",
+                    "  · {} tools: {} {}",
                     turn.tools.len(),
                     names.join(", "),
                     if all_ok { "✓" } else { "✗" }

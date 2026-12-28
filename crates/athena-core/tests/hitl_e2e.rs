@@ -502,12 +502,13 @@ async fn install_skill_deny_leaves_skills_untouched_and_approve_writes_meta() {
         .expect("lock")
         .push_back(PermissionDecision::Deny);
 
-    let engine_deny = make_engine(
+    let mut engine_deny = make_engine(
         coder_deny,
         Arc::clone(&int_deny),
         Arc::clone(&registry),
         false,
     );
+    engine_deny.config.tools.lazy_loading = false;
     let backend = Arc::new(LocalBackend::new(dir.path()).expect("backend"));
     let _ = engine_deny
         .run(
@@ -543,7 +544,8 @@ async fn install_skill_deny_leaves_skills_untouched_and_approve_writes_meta() {
         .expect("lock")
         .push_back(PermissionDecision::AllowOnce);
 
-    let engine_ok = make_engine(coder_ok, int_ok, registry, false);
+    let mut engine_ok = make_engine(coder_ok, int_ok, registry, false);
+    engine_ok.config.tools.lazy_loading = false;
     let _ = engine_ok
         .run(
             backend,

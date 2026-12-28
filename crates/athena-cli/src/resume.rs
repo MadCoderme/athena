@@ -566,12 +566,21 @@ pub fn format_resumed_history_preview(
 
     for turn in shown_slice {
         if !turn.user_text.is_empty() {
-            let prompt = if ansi {
-                "\x1b[1;36myou>\x1b[0m"
+            if ansi {
+                out.push_str(&format!(
+                    "\n  \x1b[1;36m┃ you\x1b[0m\n  \x1b[1;36m┃\x1b[0m \x1b[1m{}\x1b[0m\n\n",
+                    turn.user_text
+                ));
             } else {
-                "you>"
-            };
-            out.push_str(&format!("\n{prompt} {}\n", turn.user_text));
+                out.push_str(&format!("\n  ┃ you\n  ┃ {}\n\n", turn.user_text));
+            }
+        }
+        if !turn.tools.is_empty() || !turn.assistant_text.trim().is_empty() {
+            if ansi {
+                out.push_str("  \x1b[1;34m◆ athena\x1b[0m\n");
+            } else {
+                out.push_str("  ◆ athena\n");
+            }
         }
         if !turn.tools.is_empty() {
             let all_ok = turn.tools.iter().all(|t| t.ok);
@@ -604,20 +613,21 @@ pub fn format_resumed_history_preview(
                 "tools"
             };
             let body = format!(
-                "[⚙ {} {plural}: {}{extra} ",
+                "· {} {plural}: {}{extra} ",
                 turn.tools.len(),
                 labels.join(", ")
             );
             if ansi {
-                out.push_str(&format!("  \x1b[2m{body}\x1b[0m{mark}\x1b[2m]\x1b[0m\n"));
+                out.push_str(&format!("    \x1b[2m{body}\x1b[0m{mark}\n"));
             } else {
-                out.push_str(&format!("  {body}{mark}]\n"));
+                out.push_str(&format!("    {body}{mark}\n"));
             }
         }
         if !turn.assistant_text.trim().is_empty() {
             let rendered = render_markdown(&turn.assistant_text, ansi);
-            out.push_str(&rendered);
-            out.push('\n');
+            for line in rendered.lines() {
+                out.push_str(&format!("    {line}\n"));
+            }
         }
     }
 
@@ -767,9 +777,13 @@ mod tests {
             preview.contains("Resumed session chat-999"),
             "got:\n{preview}"
         );
-        assert!(preview.contains("you> Build app.ts"), "got:\n{preview}");
         assert!(
-            preview.contains("[⚙ 2 tools: read_file, write_file(src/app.ts) ✓]"),
+            preview.contains("┃ you\n  ┃ Build app.ts"),
+            "got:\n{preview}"
+        );
+        assert!(preview.contains("◆ athena"), "got:\n{preview}");
+        assert!(
+            preview.contains("· 2 tools: read_file, write_file(src/app.ts) ✓"),
             "got:\n{preview}"
         );
         assert!(preview.contains("Created src/app.ts."), "got:\n{preview}");

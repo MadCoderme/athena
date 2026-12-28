@@ -79,6 +79,12 @@ impl SessionStore {
                 duration_ms INTEGER NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS session_tool_groups (
+                session_id TEXT PRIMARY KEY,
+                groups_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(Self {
@@ -396,6 +402,38 @@ impl SessionStore {
             ));
         }
         Ok(recs)
+    }
+
+    pub fn get_enabled_tool_groups(&self, session_id: &str) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn.lock().expect("session store lock");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT groups_json FROM session_tool_groups WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn set_enabled_tool_groups(
+        &self,
+        session_id: &str,
+        groups: &[String],
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(groups)?;
+        let conn = self.conn.lock().expect("session store lock");
+        conn.execute(
+            "INSERT INTO session_tool_groups (session_id, groups_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET groups_json = excluded.groups_json, updated_at = excluded.updated_at",
+            params![session_id, json, now],
+        )?;
+        Ok(())
     }
 }
 

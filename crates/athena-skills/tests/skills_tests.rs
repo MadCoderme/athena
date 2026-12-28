@@ -450,3 +450,38 @@ fn detect_verifier_error_domain_maps_known_tools_and_ignores_generic() {
         None
     );
 }
+
+#[test]
+fn trigger_engine_ignores_analogy_suffixes_and_requires_sdk_context() {
+    use athena_skills::{SkillTriggerDecision, SkillTriggerEngine};
+    use athena_types::SkillsConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = SkillsConfig::default();
+
+    for prompt in [
+        "Stripe-style X-Signature HMAC header verification",
+        "build a redis-like in-memory TTL cache",
+        "terraform-inspired config diff preview",
+        "add an expo-style release note banner",
+    ] {
+        assert_eq!(
+            SkillTriggerEngine::evaluate_prompt(prompt, dir.path(), &[], &cfg),
+            SkillTriggerDecision::None,
+            "analogy prompt should not trigger DomainGap: {prompt}"
+        );
+    }
+
+    assert!(matches!(
+        SkillTriggerEngine::evaluate_prompt(
+            "integrate Stripe SDK checkout webhooks",
+            dir.path(),
+            &[],
+            &cfg
+        ),
+        SkillTriggerDecision::DomainGap {
+            domain: "stripe",
+            ..
+        }
+    ));
+}

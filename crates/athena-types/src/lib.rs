@@ -1,13 +1,19 @@
+pub mod browser;
 pub mod config;
 pub mod events;
 pub mod extensions;
 pub mod hitl;
+pub mod lsp;
 pub mod memory;
 pub mod messages;
 pub mod sandbox;
 pub mod skills;
 pub mod swarm;
+pub mod tools_config;
 
+pub use browser::{
+    BrowserConfig, BrowserExternalPolicy, BrowserSearchConfig, BrowserSearchProvider,
+};
 pub use config::{
     AcpSubagentConfig, AthenaConfig, BackendKind, CliConfig, ConfigError, ConfigOverrides,
     ContextConfig, EnvSecretResolver, HitlConfig, MapSecretResolver, ModelConfig, ModelPricing,
@@ -27,6 +33,7 @@ pub use extensions::{
 pub use hitl::{
     PermissionDecision, PermissionRequest, PlanDecision, RiskTier, UserAnswer, UserQuestion,
 };
+pub use lsp::{LspConfig, LspServerOverride};
 pub use memory::{LessonEntry, LessonScope, LessonsFile, RoutingStatRow, RunTelemetryRecord};
 pub use messages::{
     Attachment, CacheControl, CommandOutput, ContentPart, ContextRef, LineRange, Message,
@@ -43,3 +50,4 @@ pub use skills::{
 pub use swarm::{
     ReviewFinding, ReviewReport, ReviewVerdict, SubagentSpec, SwarmConfig, SwarmWorkerStatus,
 };
+pub use tools_config::{ToolGroup, ToolsConfig, tool_group_for_name};

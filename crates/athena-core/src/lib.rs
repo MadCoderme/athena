@@ -12,6 +12,7 @@ pub mod minify;
 pub mod self_heal;
 pub mod session;
 pub mod swarm;
+pub mod tool_groups;
 pub mod turn_control;
 pub mod verifier;
 
@@ -32,11 +33,11 @@ pub use events::{ChannelEventSink, CollectingEventSink, EventSink, NullEventSink
 pub use graph::{BtwResult, RunResult, WorkflowEngine};
 pub use hitl::{
     AutoPolicyHandler, BashClassification, InteractionHandler, SessionAllowlist,
-    classify_bash_command, classify_tool_risk,
+    classify_bash_command, classify_browser_tool_risk, classify_tool_risk,
 };
 pub use loop_runner::{
     DELEGATE_SCOUT_TOOL_NAME, SCOUT_ALLOWED_TOOLS, SCOUT_MAX_OUTPUT_TOKENS, SCOUT_MAX_STEPS,
-    ScoutDelegateConfig,
+    ScoutDelegateConfig, clear_session_read_cache,
 };
 pub use memory::{
     LessonExtractor, LessonStore, MAX_INJECTED_LESSON_TOKENS, MAX_INJECTED_LESSONS,
@@ -50,6 +51,10 @@ pub use session::SessionStore;
 pub use swarm::{
     SharedSwarmBudget, SwarmContext, SwarmMapResult, SwarmOrchestrator, SwarmRaceResult,
     WorkerOutcome, validate_disjoint_ownership,
+};
+pub use tool_groups::{
+    LOAD_TOOLS_TOOL_NAME, ToolGroupState, estimate_tool_schema_tokens, load_tools_tool_def,
+    preactivate_groups_for_input,
 };
 pub use turn_control::{SteerKind, TurnControl, TurnHandle};
 pub use verifier::{

@@ -15,6 +15,7 @@ athena-tools.workspace = true
 athena-skills.workspace = true
 athena-ext.workspace = true
 athena-sandbox.workspace = true
+athena-lsp.workspace = true
 athena-core.workspace = true
 athena-acp.workspace = true
 athena-bench.workspace = true
@@ -30,6 +31,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "signal", "io-std", "io-util"] }
 tokio-util.workspace = true
 toml.workspace = true
+unicode-width.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

@@ -72,6 +72,33 @@ default_network = false                  # Network disabled by default in experi
 timeout_secs = 45
 memory_mb = 512
 
+[browser]
+enabled = true
+headless = true
+external_policy = "ask"                  # "localhost_only" | "ask" (default) | "auto"
+# executable_path = "/usr/bin/chromium"
+# cdp_url = "http://127.0.0.1:9222"
+# allowlist_hosts = []
+
+[browser.search]
+provider = "duckduckgo"                  # "duckduckgo" | "brave" | "tavily" | "searxng"
+# base_url = "http://127.0.0.1:8080"     # For searxng
+# api_key_env = "BRAVE_API_KEY"          # Or TAVILY_API_KEY
+
+[tools]
+lazy_loading = true                      # Keep only core (~10 tools) loaded at init
+preload = []                             # Optional extra groups to load eagerly
+prune_unused_on_compact = true           # Drop unused lazy groups during checkpoint compaction
+
+[lsp]
+enabled = true
+inline_diagnostics = true                # Append compact LSP errors inside edit_file/write_file
+diagnostic_timeout_ms = 1200             # Never block edits longer than this
+idle_shutdown_secs = 300                 # Auto-kill unused LSP server after 5 min idle
+max_inline_diagnostics = 10              # Cap inline lines so tool outputs stay lean
+# [lsp.servers.rust]
+# command = ["rust-analyzer"]
+
 [swarm]
 enabled = true
 max_concurrency = 3

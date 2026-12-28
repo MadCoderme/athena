@@ -8,6 +8,8 @@ members = [
     "crates/athena-plugin-sdk",
     "crates/athena-ext",
     "crates/athena-sandbox",
+    "crates/athena-browser",
+    "crates/athena-lsp",
     "crates/athena-core",
     "crates/athena-acp",
     "crates/athena-bench",
@@ -29,11 +31,14 @@ athena-skills = { path = "crates/athena-skills" }
 athena-plugin-sdk = { path = "crates/athena-plugin-sdk" }
 athena-ext = { path = "crates/athena-ext" }
 athena-sandbox = { path = "crates/athena-sandbox" }
+athena-browser = { path = "crates/athena-browser" }
+athena-lsp = { path = "crates/athena-lsp" }
 athena-core = { path = "crates/athena-core" }
 athena-acp = { path = "crates/athena-acp" }
 athena-bench = { path = "crates/athena-bench" }
 
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -59,10 +64,13 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "fs", "net", "signal"] }
 tokio-util = "0.7"
 toml = "0.8"
+tracing = "0.1"
 tree-sitter = "0.24"
 tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
+unicode-width = "0.2"
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "component-model", "runtime", "std"] }
 wasmtime-wasi = "29"

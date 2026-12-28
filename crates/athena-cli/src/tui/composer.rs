@@ -139,6 +139,7 @@ impl Composer {
         self.chips.iter().map(|c| c.est_tokens).sum()
     }
 
+    #[allow(dead_code)]
     pub fn line_count(&self) -> usize {
         self.lines.len().max(1)
     }

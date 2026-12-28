@@ -260,6 +260,12 @@ pub enum AgentEvent {
         passed: bool,
         summary: String,
     },
+    ToolGroupsLoaded {
+        groups: Vec<String>,
+        #[serde(default)]
+        tool_count: usize,
+        schema_tokens_added: usize,
+    },
     RunCompleted {
         status: RunStatus,
         summary: String,
@@ -400,6 +406,11 @@ mod tests {
                 conflicts: vec![],
                 passed: true,
                 summary: "Merged 2 workers cleanly.".into(),
+            },
+            AgentEvent::ToolGroupsLoaded {
+                groups: vec!["lsp".into()],
+                tool_count: 4,
+                schema_tokens_added: 380,
             },
             AgentEvent::RunCompleted {
                 status: RunStatus::Succeeded,

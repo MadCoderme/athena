@@ -409,25 +409,18 @@ impl<'a> MdBuilder<'a> {
                 self.in_code = false;
                 let lang = std::mem::take(&mut self.code_lang);
                 let body = std::mem::take(&mut self.code_buf);
-                let box_w = self.width.saturating_sub(4).clamp(20, 76);
-                let top = if lang.is_empty() {
-                    format!("  ╭{}╮", "─".repeat(box_w))
-                } else {
-                    let lbl = format!("─ {lang} ");
-                    let fill = box_w.saturating_sub(lbl.chars().count());
-                    format!("  ╭{lbl}{}╮", "─".repeat(fill))
-                };
-                self.lines
-                    .push(Line::from(Span::styled(top, self.theme.border())));
+                if !lang.is_empty() {
+                    self.lines.push(Line::from(Span::styled(
+                        lang.clone(),
+                        self.theme.muted().add_modifier(Modifier::ITALIC),
+                    )));
+                }
                 let trimmed_body = body.strip_suffix('\n').unwrap_or(&body);
                 for code_line in trimmed_body.split('\n') {
-                    let mut spans = vec![Span::styled("  │ ", self.theme.border())];
+                    let mut spans = vec![Span::styled("│ ", self.theme.border())];
                     spans.extend(highlight_spans(code_line, &lang, self.theme));
                     self.lines.push(Line::from(spans));
                 }
-                let bot = format!("  ╰{}╯", "─".repeat(box_w));
-                self.lines
-                    .push(Line::from(Span::styled(bot, self.theme.border())));
                 self.need_blank = true;
             }
             TagEnd::List(_) => {

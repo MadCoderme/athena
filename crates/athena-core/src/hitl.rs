@@ -4,8 +4,9 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use athena_types::{
-    BudgetKind, ExtensionTrustCard, PermissionDecision, PermissionRequest, PlanDecision, RiskTier,
-    SkillRiskLevel, SkillTrustCard, UserAnswer, UserQuestion,
+    BrowserConfig, BrowserExternalPolicy, BudgetKind, ExtensionTrustCard, PermissionDecision,
+    PermissionRequest, PlanDecision, RiskTier, SkillRiskLevel, SkillTrustCard, UserAnswer,
+    UserQuestion,
 };
 use serde_json::Value;
 
@@ -394,6 +395,157 @@ pub fn classify_bash_command(cmd: &str, workspace_root: &Path) -> BashClassifica
     }
 }
 
+/// Classifies browser and web tools according to `[browser] external_policy` and localhost status.
+/// Returns `Err(reason)` when blocked outright (e.g. disabled or `localhost_only` violation).
+pub fn classify_browser_tool_risk(
+    tool_name: &str,
+    args: &Value,
+    browser_cfg: &BrowserConfig,
+    session_is_localhost: bool,
+) -> Result<PermissionRequest, String> {
+    if !browser_cfg.enabled {
+        return Err(
+            "Blocked: browser and web tools are disabled ([browser] enabled = false).".into(),
+        );
+    }
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+    match tool_name {
+        "browser_snapshot" | "browser_screenshot" | "browser_logs" | "browser_close" => {
+            Ok(PermissionRequest {
+                tool_name: tool_name.to_string(),
+                tier: RiskTier::Tier0,
+                action_summary: tool_name.to_string(),
+                session_pattern: None,
+                detail: None,
+            })
+        }
+        "web_search" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            match browser_cfg.external_policy {
+                BrowserExternalPolicy::LocalhostOnly => Err(
+                    "Blocked: web_search is disabled when [browser] external_policy = \"localhost_only\"."
+                        .into(),
+                ),
+                BrowserExternalPolicy::Auto => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: format!("web_search({query})"),
+                    session_pattern: None,
+                    detail: None,
+                }),
+                BrowserExternalPolicy::Ask => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier1,
+                    action_summary: format!("web_search({query})"),
+                    session_pattern: Some("web_search".to_string()),
+                    detail: Some("Search public web index".to_string()),
+                }),
+            }
+        }
+        "web_fetch" => {
+            let is_local = athena_browser::is_localhost_url(url);
+            if is_local {
+                return Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: format!("web_fetch({url})"),
+                    session_pattern: None,
+                    detail: None,
+                });
+            }
+            match browser_cfg.external_policy {
+                BrowserExternalPolicy::LocalhostOnly => Err(format!(
+                    "Blocked: web_fetch({url}) refused under [browser] external_policy = \"localhost_only\"."
+                )),
+                BrowserExternalPolicy::Auto => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: format!("web_fetch({url})"),
+                    session_pattern: None,
+                    detail: None,
+                }),
+                BrowserExternalPolicy::Ask => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier1,
+                    action_summary: format!("web_fetch({url})"),
+                    session_pattern: Some("web_fetch".to_string()),
+                    detail: Some(format!("Fetch external URL `{url}`")),
+                }),
+            }
+        }
+        "browser_open" => {
+            let is_local = athena_browser::is_localhost_url(url);
+            if is_local {
+                return Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: format!("browser_open({url})"),
+                    session_pattern: None,
+                    detail: None,
+                });
+            }
+            match browser_cfg.external_policy {
+                BrowserExternalPolicy::LocalhostOnly => Err(format!(
+                    "Blocked: browser_open({url}) refused under [browser] external_policy = \"localhost_only\"."
+                )),
+                BrowserExternalPolicy::Auto => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: format!("browser_open({url})"),
+                    session_pattern: None,
+                    detail: None,
+                }),
+                BrowserExternalPolicy::Ask => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier2,
+                    action_summary: format!("browser_open({url})"),
+                    session_pattern: None,
+                    detail: Some(format!("Open external URL `{url}` in isolated browser")),
+                }),
+            }
+        }
+        "browser_act" | "browser_eval" => {
+            if session_is_localhost {
+                return Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: tool_name.to_string(),
+                    session_pattern: None,
+                    detail: None,
+                });
+            }
+            match browser_cfg.external_policy {
+                BrowserExternalPolicy::LocalhostOnly => Err(format!(
+                    "Blocked: `{tool_name}` on non-localhost page refused under external_policy = \"localhost_only\"."
+                )),
+                BrowserExternalPolicy::Auto => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier0,
+                    action_summary: tool_name.to_string(),
+                    session_pattern: None,
+                    detail: None,
+                }),
+                BrowserExternalPolicy::Ask => Ok(PermissionRequest {
+                    tool_name: tool_name.to_string(),
+                    tier: RiskTier::Tier2,
+                    action_summary: tool_name.to_string(),
+                    session_pattern: None,
+                    detail: Some(format!(
+                        "Execute `{tool_name}` on external (non-localhost) browser page."
+                    )),
+                }),
+            }
+        }
+        _ => Ok(PermissionRequest {
+            tool_name: tool_name.to_string(),
+            tier: RiskTier::Tier2,
+            action_summary: tool_name.to_string(),
+            session_pattern: None,
+            detail: None,
+        }),
+    }
+}
+
 /// Classifies a tool invocation into Tier 0 / Tier 1 / Tier 2 and computes its
 /// human-readable summary and safe optional session allowlist pattern.
 pub fn classify_tool_risk(
@@ -401,10 +553,21 @@ pub fn classify_tool_risk(
     args: &Value,
     workspace_root: &Path,
 ) -> PermissionRequest {
+    if tool_name.starts_with("browser_") || tool_name.starts_with("web_") {
+        return classify_browser_tool_risk(tool_name, args, &BrowserConfig::default(), false)
+            .unwrap_or_else(|reason| PermissionRequest {
+                tool_name: tool_name.to_string(),
+                tier: RiskTier::Tier2,
+                action_summary: tool_name.to_string(),
+                session_pattern: None,
+                detail: Some(reason),
+            });
+    }
     match tool_name {
         "list_dir" | "search" | "read_file" | "read_blob" | "ast_repo_map" | "ast_outline"
         | "read_symbol" | "git_status" | "git_diff" | "delegate_scout" | "activate_skill"
-        | "search_skills" | "ask_user" | "sandbox_diff" | "sandbox_discard" | "review_diff" => {
+        | "search_skills" | "ask_user" | "sandbox_diff" | "sandbox_discard" | "review_diff"
+        | "load_tools" | "lsp_diagnostics" | "lsp_definition" | "lsp_references" | "lsp_hover" => {
             PermissionRequest {
                 tool_name: tool_name.to_string(),
                 tier: RiskTier::Tier0,

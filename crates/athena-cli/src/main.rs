@@ -1,4 +1,5 @@
 mod chat;
+mod clipboard;
 mod env_secrets;
 mod ext_cmd;
 mod hitl;

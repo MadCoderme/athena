@@ -586,6 +586,21 @@ impl EventRenderer {
                     let _ = writeln!(out, "  {mark} swarm: {summary}{conflict_note}");
                 }
             }
+            AgentEvent::ToolGroupsLoaded {
+                groups,
+                tool_count,
+                schema_tokens_added,
+            } => {
+                let line = format!(
+                    "  · loaded tools: {} (+{tool_count} tools · ~{schema_tokens_added} tok)",
+                    groups.join(", ")
+                );
+                if ansi {
+                    let _ = writeln!(out, "\x1b[2m{line}\x1b[0m");
+                } else {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
             AgentEvent::RunCompleted {
                 status,
                 summary,

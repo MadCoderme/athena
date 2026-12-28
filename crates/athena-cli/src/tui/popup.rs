@@ -273,6 +273,12 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         takes_arg: true,
     },
     SlashCommandSpec {
+        name: "/lsp",
+        usage: "/lsp [status|restart|stop]",
+        description: "Inspect, restart, or stop on-demand language servers",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/memory",
         usage: "/memory [list|add <rule>|delete <id>|clear|promote <id>]",
         description: "Inspect, add, delete, clear, or promote learned lessons",
@@ -346,8 +352,20 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/copy",
-        usage: "/copy",
-        description: "Copy last assistant reply to clipboard (OSC-52)",
+        usage: "/copy [all|code]",
+        description: "Copy last reply, full conversation, or last code block",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/export",
+        usage: "/export [path]",
+        description: "Save clean Markdown transcript to file",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/mouse",
+        usage: "/mouse",
+        description: "Toggle mouse capture (Alt+M) for native drag-select",
         takes_arg: false,
     },
     SlashCommandSpec {

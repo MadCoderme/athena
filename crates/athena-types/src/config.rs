@@ -90,6 +90,9 @@ pub struct AthenaConfig {
     pub verifiers: VerifierConfig,
     pub skills: SkillsConfig,
     pub sandbox: crate::sandbox::SandboxConfig,
+    pub browser: crate::browser::BrowserConfig,
+    pub tools: crate::tools_config::ToolsConfig,
+    pub lsp: crate::lsp::LspConfig,
     pub swarm: crate::swarm::SwarmConfig,
     pub hitl: HitlConfig,
     pub cli: CliConfig,
@@ -585,20 +588,76 @@ impl AthenaConfig {
     ) -> Result<Self, ConfigError> {
         let mut merged = toml::Value::try_from(Self::default())?;
 
-        if let Some(user_path) = user_config_path
+        let user_layer = if let Some(user_path) = user_config_path
             && user_path.exists()
         {
-            let layer = read_toml_value(user_path)?;
-            merge_toml(&mut merged, layer);
+            Some(read_toml_value(user_path)?)
+        } else {
+            None
+        };
+        let project_path = project_dir.join("athena.toml");
+        let project_layer = if project_path.exists() {
+            Some(read_toml_value(&project_path)?)
+        } else {
+            None
+        };
+
+        // If either config explicitly defines `[models]`, strip built-in default optional roles
+        // (scout/escalate/verify/vision/btw) so users don't inherit ghost Anthropic/Gemini roles
+        // they never configured.
+        let has_explicit_models = user_layer
+            .as_ref()
+            .and_then(|v| v.get("models"))
+            .is_some_and(toml::Value::is_table)
+            || project_layer
+                .as_ref()
+                .and_then(|v| v.get("models"))
+                .is_some_and(toml::Value::is_table);
+        if has_explicit_models
+            && let Some(models_tbl) = merged.get_mut("models").and_then(toml::Value::as_table_mut)
+        {
+            for opt_role in ["scout", "escalate", "verify", "vision", "btw"] {
+                models_tbl.remove(opt_role);
+            }
         }
 
-        let project_path = project_dir.join("athena.toml");
-        if project_path.exists() {
-            let layer = read_toml_value(&project_path)?;
+        if let Some(layer) = user_layer.clone() {
+            merge_toml(&mut merged, layer);
+        }
+        if let Some(layer) = project_layer.clone() {
             merge_toml(&mut merged, layer);
         }
 
         let mut cfg: Self = merged.try_into()?;
+        if has_explicit_models {
+            let role_defined = |name: &str| {
+                user_layer
+                    .as_ref()
+                    .and_then(|v| v.get("models"))
+                    .and_then(|m| m.get(name))
+                    .is_some()
+                    || project_layer
+                        .as_ref()
+                        .and_then(|v| v.get("models"))
+                        .and_then(|m| m.get(name))
+                        .is_some()
+            };
+            if !role_defined("scout") {
+                cfg.models.scout = None;
+            }
+            if !role_defined("escalate") {
+                cfg.models.escalate = None;
+            }
+            if !role_defined("verify") {
+                cfg.models.verify = None;
+            }
+            if !role_defined("vision") {
+                cfg.models.vision = None;
+            }
+            if !role_defined("btw") {
+                cfg.models.btw = None;
+            }
+        }
         cfg.apply_overrides(overrides);
         cfg.validate()?;
         Ok(cfg)

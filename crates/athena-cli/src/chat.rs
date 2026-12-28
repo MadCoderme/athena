@@ -129,6 +129,8 @@ pub async fn run_chat(
 
     let mut pending_prompt: Option<String> = None;
     let mut idle_ctrl_c_count = 0u8;
+    let lsp_manager =
+        athena_lsp::LspManagerHandle::new(backend.root().to_path_buf(), config.lsp.clone());
 
     loop {
         let input = if let Some(queued) = pending_prompt.take() {
@@ -450,6 +452,40 @@ pub async fn run_chat(
                         }
                     }
                 }
+                "/lsp" => match parts.next().unwrap_or("status") {
+                    "status" => {
+                        let statuses = lsp_manager.status_all().await;
+                        if statuses.is_empty() {
+                            println!(
+                                "LSP: enabled={} inline={} timeout={}ms idle={}s — 0 servers spawned (lazy).",
+                                config.lsp.enabled,
+                                config.lsp.inline_diagnostics,
+                                config.lsp.diagnostic_timeout_ms,
+                                config.lsp.idle_shutdown_secs
+                            );
+                        } else {
+                            for s in statuses {
+                                let pid =
+                                    s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                                println!(
+                                    "  {}  [{}]  pid={pid}  files={}  idle={}s  ({})",
+                                    s.language, s.status, s.open_files, s.idle_secs, s.command
+                                );
+                            }
+                        }
+                    }
+                    "restart" => {
+                        lsp_manager.restart_all().await;
+                        ui.print_ok("Restarted LSP manager (will respawn lazily).");
+                    }
+                    "stop" => {
+                        lsp_manager.shutdown_all().await;
+                        ui.print_ok("Stopped all active LSP servers.");
+                    }
+                    other => ui.print_warn(&format!(
+                        "Unknown /lsp subcommand `{other}`. Use status | restart | stop."
+                    )),
+                },
                 "/sandbox" => {
                     let mgr = athena_sandbox::SandboxManager::new(backend.root());
                     match parts.next().unwrap_or("list") {
@@ -606,8 +642,22 @@ pub async fn run_chat(
                 "/cost" => {
                     let total_tokens =
                         session_usage.total.total_input() + session_usage.total.output;
+                    let mut schema_note = String::new();
+                    if config.tools.lazy_loading {
+                        let mut defs = ToolRegistry::with_defaults().definitions();
+                        defs.push(athena_core::load_tools_tool_def());
+                        let mut gs = athena_core::ToolGroupState::new(defs, &config.tools, false);
+                        if let Ok(saved) = store.get_enabled_tool_groups(&active_session) {
+                            let _ = gs.activate_by_names(&saved);
+                        }
+                        let (active_tok, full_tok) = gs.schema_token_stats();
+                        let saved_tok = full_tok.saturating_sub(active_tok);
+                        schema_note = format!(
+                            " | tool schemas: ~{active_tok} / ~{full_tok} tok (~{saved_tok} saved/step)"
+                        );
+                    }
                     println!(
-                        "tokens: {} ({:.0}% cached) | cost: ${:.4} | saved: ~{:.0}% vs {}",
+                        "tokens: {} ({:.0}% cached) | cost: ${:.4} | saved: ~{:.0}% vs {}{schema_note}",
                         format_tokens(total_tokens),
                         session_usage.cache_hit_pct(),
                         session_usage.total.cost_usd,
@@ -855,7 +905,7 @@ pub async fn run_chat(
         });
 
         let turn_result = engine
-            .run_with_control(
+            .run_with_control_and_lsp(
                 Arc::clone(&backend),
                 UserInput::text_only(input),
                 Some(active_session.clone()),
@@ -863,6 +913,7 @@ pub async fn run_chat(
                 sink,
                 Some(store),
                 turn_control,
+                Some(lsp_manager.clone()),
             )
             .await;
         sig_task.abort();
@@ -906,6 +957,7 @@ pub async fn run_chat(
         }
     }
 
+    lsp_manager.shutdown_all().await;
     Ok(())
 }
 
